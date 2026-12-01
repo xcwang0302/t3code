@@ -23,6 +23,13 @@ await q.goto("https://kanban.lumioi.com/", { waitUntil: "domcontentloaded" });
 const live = await p.waitForFunction((n) => +(/(\d+) 人在线/.exec(document.querySelector("#meta").textContent) || [0, 0])[1] > n, { timeout: 15000, polling: 500 }, n1).then(() => true, () => false);
 console.log("live channel:", live ? "ok" : "NOT CONNECTED", "| meta:", await p.$eval("#meta", (e) => e.textContent));
 await q.close();
+// Updates and votes: the list opens for a reader. Only looks; casts no vote.
+await p.click("#updBtn");
+const upd = await p.waitForFunction(() => { const l = [...document.querySelectorAll("#updList li")]; return l.length > 0 && !/加载中|没加载出来/.test(l[0].textContent) && l.length; }, { timeout: 15000, polling: 500 }).then((h) => h.jsonValue(), () => 0);
+console.log("updates panel:", upd ? "ok" : "DID NOT LOAD", "| rows:", await p.$$eval("#updList li.u", (n) => n.length), "| button:", await p.$eval("#updBtn", (e) => e.textContent));
+await p.screenshot({ path: "shots/live-updates.png" });
+await p.click("#updClose");
+if (!upd) process.exitCode = 1;
 await p.click("#editBtn"); await p.waitForSelector("dialog[open]");
 await p.type("#nm", "上线检查"); await p.type("#pw", PW); await p.click("#loginGo");
 await p.waitForFunction(() => !document.querySelector("#ebar").hidden, { timeout: 15000 });

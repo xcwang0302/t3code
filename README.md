@@ -15,6 +15,25 @@
 
 两个人同时改时按卡片合并：改的是不同卡片，两边都保留；改的是同一张卡片的同一处，后保存的生效。撤销只撤自己的改动。
 
+## 更新和投票
+顶部的「更新」按钮打开一个列表，列出每个人改了什么。不登录也能看；投票要登录。
+- 一条更新是什么：一个人改了一张卡片、一条箭头、一个分组、一个区块、一步讲解或页面标题的内容。新建和删除也算。
+- 不算更新的改动：拖动位置、调宽度、换颜色、调顺序。
+- 同一个人对同一项只有一条待投票的更新：
+  - 再改，这条更新的内容跟着变，已有的票清零，因为投的是旧内容；
+  - 改回原样，这条更新自动消失。
+- 投票：每条更新 3 票。提出的人算 1 票同意，再有 2 个人同意就通过。
+  - 可以投同意或不同意；通过之前可以改票或收回。
+  - 提出的人不能给自己投；可以「撤回」，画布上的内容不变。
+  - 通过之后不能再改票。
+- 筛选：「全部」「我提的」「等我投票」「已通过」。点一条更新，画布移到那张卡片并显示原来和现在的内容。
+- 「已通过」里有「复制已通过的清单」，用来把通过的更新记下来，放进下一轮迭代。
+
+限制：
+- 「谁」只按登录时填的名字区分，没有个人账号。两个人填同一个名字会被当成一个人，也防不了有人填别人的名字。
+- 一次保存改动超过 30 项（恢复历史版本时会这样）不记成更新。
+- 箭头和讲解步骤的更新在画布上没有轮廓，只会把画布移过去。
+
 ## 组成
 - `public/`：页面（`index.html`、`app.js`、`app.css`）、初始内容 `default-doc.json`、安全头 `_headers`
 - `src/worker.js`：接口
@@ -22,6 +41,9 @@
   - `GET /api/ws`：公开的 WebSocket，只读。每次保存后，服务器把新版本推给所有开着的页面，并广播在线人数
   - `POST /api/login`：用口令换取 30 天有效的登录凭证；同一 IP 15 分钟内输错 8 次会被暂时拒绝
   - `PUT /api/doc`、`/api/history`：需要登录
+  - `GET /api/updates`：公开，列出待投票和已通过的更新
+  - `POST /api/updates/:id/vote`（`{name, vote}`，`vote` 为 1 同意、-1 不同意、0 收回）、`POST /api/updates/:id/withdraw`：需要登录
+- `src/updates.js`：比对一次保存前后的内容，得出改了哪些项。`worker.js` 在每次保存成功后调用它，结果写进 `updates` 表，票写进 `votes` 表
 - 实时通道是一个 Durable Object（`Room`，在 `src/worker.js` 里），它只转发，不存数据。通道断开时页面自动重连，重连期间每 6 秒查一次有没有新版本
 - `schema.sql`：建表。`seed.sql` 和 `public/default-doc.json` 由 `node scripts/make-default-doc.mjs <board-canvas.html>` 生成
 - 数据存在 Cloudflare D1 的 `kanban-lumioi` 数据库，部署在个人 Cloudflare 账号下（`wrangler.toml` 里的 `account_id`）
@@ -36,11 +58,12 @@
 ## 本地测试
 ```sh
 echo "EDIT_PASSWORD=test-pass-123" > .dev.vars
-wrangler d1 execute kanban-lumioi --local --file schema.sql
-wrangler d1 execute kanban-lumioi --local --file seed.sql
-wrangler dev --local --port 8787
-cd test && npm install && node ui.mjs      # 51 项端到端检查，只能对本地跑：它会写入测试内容和恶意 HTML
-node live.mjs                              # 在 test/ 里运行。对线上做只读检查：会登录、会连实时通道，但不改任何内容
+S=$(mktemp -d)                             # 每次用一个新的空数据库目录，上一轮测试留下的内容会让结果不准
+wrangler d1 execute kanban-lumioi --local --persist-to "$S" --file schema.sql
+wrangler d1 execute kanban-lumioi --local --persist-to "$S" --file seed.sql
+wrangler dev --local --port 8787 --persist-to "$S"
+cd test && npm install && node ui.mjs      # 80 项端到端检查，只能对本地跑：它会写入测试内容和恶意 HTML
+node live.mjs                              # 在 test/ 里运行。对线上做只读检查：会登录、会连实时通道、会打开更新列表，但不改内容、不投票
 ```
 
 `compatibility_date` 设为 2026-04-28，因为本机的 wrangler 4.84 最高只支持到这一天。

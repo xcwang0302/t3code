@@ -337,6 +337,140 @@ d = await serverDoc();
 check("undo takes back only my own edit", !d.nodes.find((n) => n.id === "t1").html.includes("甲改的") && d.nodes.find((n) => n.id === "t3").html.includes("乙改的"));
 const hist = await (await fetch(BASE + "/api/history", { headers: { authorization: "Bearer " + (await page.evaluate(() => localStorage.getItem("kb.token"))) } })).json();
 check("typing does not flood the history", hist.versions.length <= 3, `${hist.versions.length} rows`);
+
+// ---- updates and votes ----
+mark("updates: what the server recorded");
+const jget = async (path) => (await fetch(BASE + path)).json();
+const tokA = await page.evaluate(() => localStorage.getItem("kb.token"));
+const send = async (method, path, body, auth = true) => {
+  const r = await fetch(BASE + path, { method, headers: { "content-type": "application/json", ...(auth ? { authorization: "Bearer " + tokA } : {}) }, body: JSON.stringify(body) });
+  return { status: r.status, data: await r.json() };
+};
+const putDoc = async (name, change) => {
+  const cur = await jget("/api/doc");
+  change(cur.doc);
+  return send("PUT", "/api/doc", { base: cur.rev, doc: cur.doc, session: "api-" + name, fresh: true, name });
+};
+const ups = async () => (await jget("/api/updates")).updates;
+const voteApi = (id, name, vote) => send("POST", `/api/updates/${id}/vote`, { name, vote });
+const li = (id) => `#updList li[data-update="${id}"]`;
+const actBtn = (pg, id, text) => pg.evaluate((i, t) => { const b = [...document.querySelectorAll(`#updList li[data-update="${i}"] .acts button`)].find((x) => x.textContent === t); if (b) b.click(); return !!b; }, id, text);
+const slot = (pg, id, txt) => pg.waitForFunction((i, t) => [...document.querySelectorAll(`#updList li[data-update="${i}"] .slot`)].some((s) => s.textContent === t), { timeout: 8000, polling: 300 }, id, txt).then(() => true, () => false);
+const appears = (pg, sel) => pg.waitForSelector(sel, { timeout: 8000 }).then(() => true, () => false);
+
+let us = await ups();
+const isOpen = (u) => u.status === "open";
+const u3 = us.find((u) => u.kind === "node" && u.target === "t3" && u.author === "测试员乙" && isOpen(u));
+check("someone's edit to a card is listed as one update", !!u3 && u3.action === "edit" && u3.after.html.includes("乙改的") && !u3.before.html.includes("乙改的"), u3 ? u3.action : `none of ${us.length}`);
+check("a person has one open update per item, however many saves", new Set(us.filter(isOpen).map((u) => [u.author, u.kind, u.target].join())).size === us.filter(isOpen).length);
+
+mark("updates: a reader looks");
+await reader.bringToFront();
+await reader.click("#updBtn");
+check("a reader can open the list without signing in", await appears(reader, li(u3.id)));
+
+mark("updates: mine in one click");
+await page.bringToFront();
+await page.click("#updBtn");
+await page.waitForSelector("#updList li.u");
+const tabOn = await page.$eval("#updTabs .btn.on", (e) => e.dataset.tab);
+const who = await page.$$eval("#updList li.u .note", (n) => n.map((x) => x.textContent));
+check("one click shows the updates I proposed", tabOn === "mine" && who.length > 0 && who.every((t) => t.startsWith("测试员甲（我）")), `${tabOn}, ${who.length} rows`);
+check("the cards I changed are outlined on the canvas", (await page.$$(".upd-mine")).length > 0);
+await page.click('#updTabs [data-tab="all"]');
+await page.click(li(u3.id) + " .uh");
+await page.waitForSelector(li(u3.id) + " .diff");
+check("opening an update shows before and after, and marks the card",
+  (await page.$eval(li(u3.id) + " .now", (e) => e.textContent)).includes("乙改的") && !(await page.$eval(li(u3.id) + " .was", (e) => e.textContent)).includes("乙改的") &&
+  (await page.$eval('.n[data-id="t3"]', (e) => e.classList.contains("upd-on"))));
+await sleep(800);
+const t3box = await center(page, '.n[data-id="t3"]');
+check("the canvas moved to the card, clear of the panel", t3box.x > 0 && t3box.x + t3box.w / 2 < 1440 - 360 && t3box.y > 0 && t3box.y < 900, `${Math.round(t3box.x)},${Math.round(t3box.y)}`);
+await page.screenshot({ path: SHOTS + "11-updates.png" });
+
+mark("updates: voting");
+await other.bringToFront();
+await other.click("#updBtn");
+await other.waitForSelector(li(u3.id));
+check("the proposer gets no vote buttons, only 撤回", !(await actBtn(other, u3.id, "同意")) && (await other.$$eval(li(u3.id) + " .acts button", (b) => b.map((x) => x.textContent).join())) === "撤回");
+await page.bringToFront();
+await actBtn(page, u3.id, "同意");
+check("my vote takes the second of three places", (await slot(page, u3.id, "✓ 测试员乙")) && (await slot(page, u3.id, "✓ 测试员甲")));
+check("the proposer sees the vote arrive without reloading", await slot(other, u3.id, "✓ 测试员甲"));
+check("voting needs sign-in", (await send("POST", `/api/updates/${u3.id}/vote`, { name: "路人", vote: 1 }, false)).status === 401);
+check("the proposer cannot add a vote of their own", (await voteApi(u3.id, "测试员乙", 1)).status === 400);
+let vr = await voteApi(u3.id, "测试员丙", -1);
+let cur3 = (await ups()).find((u) => u.id === u3.id);
+check("a vote against keeps the update open", vr.status === 200 && vr.data.passed === false && cur3.status === "open" && cur3.votes.length === 2);
+vr = await voteApi(u3.id, "测试员丁", 1);
+check("there is no fourth vote", vr.status === 409 && vr.data.error === "full");
+vr = await voteApi(u3.id, "测试员丙", 1);
+cur3 = (await ups()).find((u) => u.id === u3.id);
+check("a changed vote counts: three in favour passes the update", vr.data.passed === true && cur3.status === "passed" && cur3.passedAt > 0);
+check("a passed update is final", (await voteApi(u3.id, "测试员丙", -1)).status === 409);
+check("the proposer is told it passed", await other.waitForFunction(() => /通过了/.test(document.querySelector("#toast").textContent), { timeout: 8000, polling: 300 }).then(() => true, () => false));
+await page.click('#updTabs [data-tab="passed"]');
+check("it is kept under 已通过", (await appears(page, li(u3.id) + ".passed")) && (await page.$eval(li(u3.id) + " .acts", (e) => e.textContent)).includes("3 票同意"));
+await page.screenshot({ path: SHOTS + "12-passed.png" });
+await page.click("#updClose");
+check("closing the panel removes the outlines", (await page.$$(".upd-mine, .upd-other, .upd-on, .upd-ok")).length === 0);
+
+mark("updates: a new one, live");
+await reader.bringToFront();
+await reader.click('#updTabs [data-tab="all"]');
+await page.bringToFront();
+await page.click('#chapters .btn:nth-child(2)');
+await sleep(1000);
+await openText(page, "t4");
+await page.keyboard.type("投票测试");
+await page.keyboard.press("Escape");
+await waitSaved(page);
+let u4 = (await ups()).find((u) => u.target === "t4" && u.author === "测试员甲" && isOpen(u));
+check("editing a card makes an update", !!u4 && u4.after.html.includes("投票测试"));
+check("it shows up in an open list without reloading", await appears(reader, li(u4.id)));
+mark("updates: sign in to vote");
+await reader.bringToFront();
+await actBtn(reader, u4.id, "同意");
+await reader.waitForSelector("dialog[open]");
+check("voting from a reader asks to sign in first", (await reader.$eval("#loginTitle", (e) => e.textContent)) === "登录后投票");
+await reader.type("#nm", "测试员丙");
+await reader.type("#pw", PW);
+await reader.click("#loginGo");
+check("after signing in the vote is cast, without entering edit mode", (await slot(reader, u4.id, "✓ 测试员丙")) && (await reader.$eval("#ebar", (e) => e.hidden)));
+mark("updates: editing again");
+await page.bringToFront();
+await openText(page, "t4");
+await page.keyboard.type("再改");
+await page.keyboard.press("Escape");
+await waitSaved(page);
+let again = (await ups()).find((u) => u.target === "t4" && u.author === "测试员甲" && isOpen(u));
+check("editing again changes the same update and clears votes on the old text", !!again && again.id === u4.id && again.votes.length === 0 && again.after.html.includes("再改"), again ? `${again.id}/${u4.id}, ${again.votes.length} votes` : "gone");
+await undoKey(page);
+await waitSaved(page);
+await undoKey(page);
+await waitSaved(page);
+check("putting the text back removes the update", !(await ups()).some((u) => u.id === u4.id), (await serverDoc()).nodes.find((n) => n.id === "t4").html.slice(0, 80));
+
+mark("updates: layout, cascade, withdraw");
+const count0 = (await ups()).length;
+let pr = await putDoc("测试员丁", (d) => { d.nodes.find((n) => n.id === "t2").x += 40; d.frames[0].c = "var(--chart-3,#2f9e44)"; d.frames[0].w += 10; });
+check("moving, resizing and recolouring are not updates", pr.status === 200 && pr.data.upd === false && (await ups()).length === count0, `status ${pr.status}`);
+const endId = (s) => String(s).split("@")[0].replace(/\.[tblr]$/, "");
+let victim = "";
+pr = await putDoc("测试员丁", (d) => {
+  const keep = new Set(["req", "t1", "t2", "t3", "t4"]);
+  victim = d.edges.map((e) => endId(e.from)).find((id) => !keep.has(id) && d.nodes.some((n) => n.id === id && n.kind !== "group"));
+  d.nodes = d.nodes.filter((n) => n.id !== victim);
+  d.edges = d.edges.filter((e) => endId(e.from) !== victim && endId(e.to) !== victim);
+  for (const g of d.nodes) if (g.wrap) g.wrap = g.wrap.filter((id) => id !== victim);
+  for (const s of d.tour) if (s.ids) s.ids = s.ids.filter((id) => id !== victim);
+});
+const byD = (await ups()).filter((u) => u.author === "测试员丁");
+check("deleting a card is one update; its arrows, group and tour steps are not counted", pr.data.upd === true && byD.length === 1 && byD[0].action === "del" && byD[0].target === victim, byD.map((u) => u.kind + ":" + u.action).join());
+check("only the proposer can withdraw", (await send("POST", `/api/updates/${byD[0].id}/withdraw`, { name: "测试员甲" })).status === 409);
+check("a withdrawn update leaves the list", (await send("POST", `/api/updates/${byD[0].id}/withdraw`, { name: "测试员丁" })).status === 200 && !(await ups()).some((u) => u.id === byD[0].id));
+await sleep(1500);
+await page.bringToFront();
 await reader.close();
 await other.close();
 

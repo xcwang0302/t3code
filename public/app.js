@@ -139,6 +139,7 @@
       }
     }
     for (const [k, e] of els) if (!want.has(k)) { e.remove(); els.delete(k); }
+    markUpdates();
     buildChapters();
     place();
   }
@@ -592,6 +593,7 @@
       lastAt = r.data.updatedAt;
       setStatus(dirty ? "有改动…" : "已保存");
       renderMeta();
+      if (r.data.upd) updSoon();
     } else if (r && r.status === 409 && r.data && r.data.doc) {
       // Someone saved first: fold their version in and send ours again.
       dirty = true;
@@ -638,6 +640,7 @@
   function onRemote(m) {
     if (!m) return;
     if (m.t === "n") { peers = +m.n || 0; renderMeta(); return; }
+    if (m.t === "upd" || m.upd) updSoon();
     if (m.t !== "doc" || !(m.rev > rev)) return;
     if (saving || moving()) { pendingRemote = m; return; }
     if (!m.doc) { pull(); return; }
@@ -692,6 +695,7 @@
       if (online && !document.hidden) {
         const r = await api("GET", "/api/rev");
         if (r.ok && r.data.rev > rev) await pull();
+        if (!live && !updEl.hidden) updSoon();
       }
     } catch {}
     schedulePoll();
@@ -1392,7 +1396,9 @@
   $("#title").addEventListener("dblclick", (e) => { if (editing && !preview) startText("title", e.currentTarget); });
 
   // ---------- edit mode, sign-in, history ----------
-  function openLogin(msg) {
+  function openLogin(msg, what) {
+    $("#loginTitle").textContent = what || "进入编辑";
+    $("#loginGo").textContent = what ? "登录" : "进入编辑";
     $("#nm").value = myName;
     $("#pw").value = "";
     const err = $("#loginErr");
@@ -1485,6 +1491,7 @@
 
   async function openHistory() {
     const list = $("#histList");
+    if (!updEl.hidden) closeUpdates();
     $("#hist").hidden = false;
     list.textContent = "";
     list.append(mk("li", "muted", "加载中…"));
@@ -1550,6 +1557,233 @@
   });
   window.addEventListener("online", () => { if (ready && !ws) connect(); });
 
+  // ---------- updates and votes ----------
+  // The server lists every content change to a card, arrow, frame or tour step as one "update".
+  // The proposer counts as the first of three votes; when two more people agree it has passed.
+  const U = { list: [], tab: "", on: 0, at: 0, timer: 0, loaded: false, need: 3, drawn: "" };
+  const updEl = $("#upd"), updList = $("#updList"), updBtn = $("#updBtn"), updTabs = $("#updTabs");
+  const KIND = { node: "卡片", group: "分组", edge: "箭头", frame: "区块", step: "讲解", title: "页面标题" };
+  const ACT = { add: "加了", edit: "改了", del: "删了" };
+  function plain(html) {
+    const t = document.createElement("template");
+    t.innerHTML = String(html || "").replace(/<\/(h[1-6]|div|p|li|tr)>|<br\s*\/?>/gi, "$&\n");
+    return t.content.textContent.split("\n").map((s) => s.replace(/\s+/g, " ").trim()).filter(Boolean).join("\n");
+  }
+  const short = (s, n = 16) => { s = String(s || "").split("\n")[0]; return s.length > n ? s.slice(0, n) + "…" : s; };
+  const uKind = (u) => (u.kind === "node" && (u.after || u.before || {}).kind === "group" ? "group" : u.kind);
+  function nameOf(id) {
+    const n = doc.nodes.find((x) => x.id === id);
+    if (n) return short(n.kind === "group" ? n.label : plain(n.html), 12) || "卡片";
+    const f = doc.frames.find((x) => x.id === id);
+    return f ? short(f.title, 12) || "区块" : "已删除的卡片";
+  }
+  // What an update's before or after says, as plain text.
+  function uText(u, x) {
+    if (!x) return "";
+    const k = uKind(u), list = (v) => (Array.isArray(v) ? v : []);
+    if (k === "node") return plain(x.html);
+    if (k === "group") return (x.label || "没有名字") + "：" + (list(x.wrap).map(nameOf).join("、") || "空");
+    if (k === "edge") return nameOf(endOf(x.from).id) + " → " + nameOf(endOf(x.to).id) + (x.label ? "：" + x.label : "");
+    if (k === "frame") return [[x.no, x.title].filter(Boolean).join(" "), x.sub].filter(Boolean).join("\n");
+    if (k === "step") return [x.t, x.text, x.chapter ? "顶部按钮：" + x.chapter : ""].filter(Boolean).join("\n");
+    return String(x.title || "");
+  }
+  function uTitle(u) {
+    const k = uKind(u), x = u.after || u.before || {};
+    if (k === "title") return "改了页面标题";
+    const name = k === "edge" ? uText(u, x).split("：")[0] : short(k === "group" ? x.label : k === "frame" ? x.title : k === "step" ? x.t : plain(x.html));
+    return (ACT[u.action] || "改了") + KIND[k] + (name ? `「${name}」` : "");
+  }
+  const mine = (u) => !!myName && u.author === myName;
+  const myVote = (u) => { const v = u.votes.find((v) => v.name === myName); return v ? v.vote : 0; };
+  const slotsLeft = (u) => U.need - 1 - u.votes.length;
+  const canVote = (u) => u.status === "open" && !mine(u) && (myVote(u) !== 0 || slotsLeft(u) > 0);
+  const TABS = [
+    ["all", "全部", () => true],
+    ["mine", "我提的", mine],
+    ["todo", "等我投票", (u) => !!myName && canVote(u) && !myVote(u)],
+    ["passed", "已通过", (u) => u.status === "passed"],
+  ];
+  const tabRows = (id) => U.list.filter(TABS.find((t) => t[0] === id)[2]);
+  const signedIn = () => !!token && tokenExp > Date.now() + 60000 && !!myName;
+
+  // Outlines the cards, groups and frames behind the updates in the open list.
+  function markUpdates() {
+    const marks = new Map();
+    if (!updEl.hidden && !preview && U.tab) {
+      for (const u of tabRows(U.tab)) {
+        const k = uKind(u), key = k === "frame" ? "fr:" + u.target : k === "node" || k === "group" ? u.target : "";
+        if (!key || !u.after) continue;
+        const c = u.id === U.on ? "upd-on" : u.status === "passed" ? "upd-ok" : mine(u) ? "upd-mine" : "upd-other";
+        if (marks.get(key) !== "upd-on" && (c === "upd-on" || !marks.has(key))) marks.set(key, c);
+      }
+    }
+    for (const [k, e] of els) {
+      const c = marks.get(k);
+      for (const x of ["upd-on", "upd-ok", "upd-mine", "upd-other"]) e.classList.toggle(x, c === x);
+    }
+  }
+  function renderUpdates() {
+    const open = U.list.filter((u) => u.status === "open").length;
+    updBtn.textContent = open ? `更新 ${open}` : "更新";
+    updBtn.classList.toggle("on", !updEl.hidden);
+    markUpdates();
+    if (updEl.hidden) { U.drawn = ""; return; }
+    // Rebuilding the list under the pointer would swallow a click, so only do it when it changed.
+    const drawn = JSON.stringify([U.tab, U.on, U.loaded, myName, U.need, U.list]);
+    if (drawn === U.drawn) return;
+    U.drawn = drawn;
+    updTabs.textContent = "";
+    for (const [id, label] of TABS) {
+      const n = tabRows(id).length, b = mk("button", "btn small" + (U.tab === id ? " on" : ""), n ? `${label} ${n}` : label);
+      b.dataset.tab = id;
+      b.addEventListener("click", () => { U.tab = id; U.on = 0; renderUpdates(); });
+      updTabs.append(b);
+    }
+    $("#updCopy").hidden = U.tab !== "passed" || !tabRows("passed").length;
+    updList.textContent = "";
+    if (!U.loaded) { updList.append(mk("li", "muted", "加载中…")); return; }
+    if ((U.tab === "mine" || U.tab === "todo") && !myName) {
+      const li = mk("li", "muted", "先登录，页面才知道哪些是你提的、哪些等你投票。");
+      const d = mk("div");
+      d.append(btn("登录", () => { afterLogin = renderUpdates; openLogin("", "登录"); }, "primary"));
+      li.append(d);
+      updList.append(li);
+      return;
+    }
+    const rows = tabRows(U.tab);
+    if (!rows.length) {
+      updList.append(mk("li", "muted", { all: "还没有更新。进入编辑后，每改一张卡片就会在这里多一条。", mine: "你还没有提过更新。进入编辑后，每改一张卡片就会在这里多一条。", todo: "没有等你投票的更新。", passed: "还没有通过的更新。" }[U.tab]));
+      return;
+    }
+    for (const u of rows) {
+      const li = mk("li", "u" + (u.id === U.on ? " on" : "") + (u.status === "passed" ? " passed" : "") + (mine(u) ? " mine" : ""));
+      li.dataset.update = u.id;
+      const head = mk("button", "uh");
+      head.append(mk("div", "when", uTitle(u)), mk("div", "note", `${u.author}${mine(u) ? "（我）" : ""} 提出 · ${fmt(u.updatedAt)}`));
+      head.addEventListener("click", () => focusUpdate(u));
+      li.append(head);
+      if (u.id === U.on) {
+        const d = mk("div", "diff");
+        if (u.before) d.append(mk("div", "lbl", "原来"), mk("div", "was", uText(u, u.before) || "（空）"));
+        if (u.after) d.append(mk("div", "lbl", u.before ? "现在" : "内容"), mk("div", "now", uText(u, u.after) || "（空）"));
+        li.append(d);
+      }
+      const tally = mk("div", "tally");
+      const slots = [{ name: u.author, vote: 1, own: true }, ...u.votes];
+      for (let i = 0; i < U.need; i++) {
+        const s = slots[i], p = mk("span", "slot" + (s ? (s.vote === 1 ? " yes" : " no") : ""), s ? (s.vote === 1 ? "✓ " : "✕ ") + s.name : "待投");
+        if (s) p.title = s.own ? "提出的人算一票同意" : s.vote === 1 ? "同意" : "不同意";
+        tally.append(p);
+      }
+      li.append(tally);
+      const act = mk("div", "acts");
+      const yes = 1 + u.votes.filter((v) => v.vote === 1).length, no = u.votes.length + 1 - yes;
+      if (u.status === "passed") act.append(mk("span", "ok", `${U.need} 票同意，${fmt(u.passedAt)} 通过`));
+      else {
+        act.append(mk("span", "muted", no ? `${no} 人不同意，改票后才能通过` : `还差 ${U.need - yes} 票同意`));
+        if (mine(u)) act.append(btn("撤回", () => withdraw(u), "", "不再征求投票；画布上的内容不会变"));
+        else if (canVote(u) || (!myName && slotsLeft(u) > 0)) {
+          const v = myName ? myVote(u) : 0;
+          act.append(
+            btn("同意", () => vote(u, v === 1 ? 0 : 1), v === 1 ? "on" : "", v === 1 ? "再点一下收回这一票" : ""),
+            btn("不同意", () => vote(u, v === -1 ? 0 : -1), v === -1 ? "on" : "", v === -1 ? "再点一下收回这一票" : ""),
+          );
+        }
+      }
+      li.append(act);
+      updList.append(li);
+    }
+  }
+  // Shows what one update changed and moves the canvas to it.
+  function focusUpdate(u) {
+    U.on = U.on === u.id ? 0 : u.id;
+    renderUpdates();
+    if (!U.on || preview) return;
+    const k = uKind(u), x = u.after || u.before || {};
+    if (k === "title") return;
+    if (k === "step") { const i = doc.tour.findIndex((s) => s.id === u.target); if (i >= 0) show(i); return; }
+    const ids = (k === "edge" ? [endOf(x.from).id, endOf(x.to).id] : [u.target]).filter((id) => R[id]);
+    if (!ids.length) { toast("这一项已经不在画布上了，原来的内容在右边"); return; }
+    // Fit into the part of the canvas the panel does not cover.
+    const r = pad(union(ids), 70), h = vp.clientHeight, side = vp.clientWidth > 760 ? updEl.offsetWidth : 0, w = vp.clientWidth - side;
+    const s = clampS(Math.min((w - 36) / Math.max(1, r.w), (h - 36) / Math.max(1, r.h), 1.1));
+    flyTo({ s, x: w / 2 - (r.x + r.w / 2) * s, y: h / 2 - (r.y + r.h / 2) * s }, 600);
+  }
+  async function loadUpdates() {
+    clearTimeout(U.timer);
+    U.timer = 0;
+    U.at = Date.now();
+    let r = null;
+    try { r = await api("GET", "/api/updates"); } catch {}
+    if (!r || !r.ok || !Array.isArray(r.data.updates)) { if (!U.loaded && !updEl.hidden) { U.drawn = ""; updList.textContent = ""; updList.append(mk("li", "muted", "没加载出来，稍后再试。")); } return; }
+    const was = new Map(U.list.map((u) => [u.id, u.status]));
+    U.need = r.data.need || 3;
+    U.list = r.data.updates.filter((u) => u && Array.isArray(u.votes));
+    if (U.loaded) for (const u of U.list) if (u.status === "passed" && was.get(u.id) === "open" && mine(u)) toast(`你提的「${uTitle(u)}」拿到 ${U.need} 票同意，通过了`);
+    U.loaded = true;
+    if (!U.list.some((u) => u.id === U.on)) U.on = 0;
+    renderUpdates();
+  }
+  // Refresh after a change somewhere: quickly while the panel is open, lazily while it is closed.
+  function updSoon() {
+    if (U.timer) return;
+    U.timer = setTimeout(loadUpdates, Math.max(250, U.at + (updEl.hidden ? 20000 : 2000) - Date.now()));
+  }
+  function openUpdates() {
+    $("#hist").hidden = true;
+    exitPreview();
+    updEl.hidden = false;
+    if (!U.tab) U.tab = myName && U.list.some(mine) ? "mine" : "all";
+    renderUpdates();
+    loadUpdates();
+  }
+  function closeUpdates() {
+    updEl.hidden = true;
+    U.on = 0;
+    renderUpdates();
+  }
+  async function vote(u, v) {
+    if (!signedIn()) {
+      afterLogin = () => { renderUpdates(); if (mine(u)) toast("这条是你自己提的，已经算一票同意"); else vote(u, v); };
+      openLogin("", "登录后投票");
+      return;
+    }
+    let r = null;
+    try { r = await api("POST", `/api/updates/${u.id}/vote`, { name: myName, vote: v }, true); } catch {}
+    if (r && r.status === 401) {
+      token = "";
+      store.removeItem("kb.token");
+      afterLogin = () => vote(u, v);
+      openLogin("口令换过了，或者登录过期了。", "登录后投票");
+      return;
+    }
+    const err = r && r.data && r.data.error;
+    if (!r || !r.ok) toast(err === "full" ? `这条更新的 ${U.need} 票已经投满了` : err === "closed" ? "这条更新已经通过了，票不能再改" : err === "own" ? "这条是你自己提的，已经算一票同意" : err === "not found" ? "这条更新已经撤回了" : "没投上，稍后再试");
+    else if (r.data.passed) toast(`${U.need} 票同意，这条更新通过了`);
+    loadUpdates();
+  }
+  async function withdraw(u) {
+    if (!confirm("撤回这条更新？画布上的内容不会变，只是不再征求投票。")) return;
+    if (!signedIn()) { afterLogin = () => withdraw(u); openLogin("", "登录"); return; }
+    let r = null;
+    try { r = await api("POST", `/api/updates/${u.id}/withdraw`, { name: myName }, true); } catch {}
+    if (!r || !r.ok) toast("没撤回成功：它可能已经通过了，或者不是你提的");
+    loadUpdates();
+  }
+  function copyPassed() {
+    const rows = tabRows("passed");
+    const text = rows.map((u) => {
+      const body = uText(u, u.after || u.before).split("\n").filter(Boolean).map((s) => "  " + s).join("\n");
+      return `- ${uTitle(u)}（${u.author} 提出，${u.votes.map((v) => v.name).join("、")} 同意，${fmt(u.passedAt)} 通过）` + (body ? "\n" + body : "");
+    }).join("\n");
+    const done = () => toast(`已复制 ${rows.length} 条通过的更新`), fail = () => toast("没复制成功，可以直接选中右边的文字复制");
+    try { navigator.clipboard.writeText(text).then(done, fail); } catch { fail(); }
+  }
+  updBtn.addEventListener("click", () => (updEl.hidden ? openUpdates() : closeUpdates()));
+  $("#updClose").addEventListener("click", closeUpdates);
+  $("#updCopy").addEventListener("click", copyPassed);
+
   // ---------- start ----------
   function normalize(d) {
     if (!d || typeof d !== "object") d = {};
@@ -1591,6 +1825,7 @@
     });
     connect();
     schedulePoll();
+    loadUpdates();
   }
   init();
 })();
