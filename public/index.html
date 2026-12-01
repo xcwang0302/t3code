@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="robots" content="noindex">
+<meta name="color-scheme" content="light dark">
+<title>看板功能 · 无限画布</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='3' y='5' width='7' height='22' rx='2' fill='%231c7ed6'/%3E%3Crect x='12.5' y='5' width='7' height='15' rx='2' fill='%23f08c00'/%3E%3Crect x='22' y='5' width='7' height='9' rx='2' fill='%232f9e44'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/app.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<header class="top">
+  <h1 id="title">看板功能 · 无限画布</h1>
+  <nav class="chapters" id="chapters" aria-label="章节"></nav>
+  <span class="sp"></span>
+  <span class="meta" id="meta" aria-live="polite"></span>
+  <button class="btn sq" id="zout" aria-label="缩小">−</button>
+  <button class="btn sq" id="zin" aria-label="放大">+</button>
+  <button class="btn primary" id="editBtn">编辑</button>
+</header>
+
+<div class="ebar" id="ebar" hidden>
+  <button class="btn" id="addCard">＋ 卡片</button>
+  <button class="btn" id="addNote">＋ 便签</button>
+  <button class="btn" id="connect" title="选中一张卡片，再点另一张，画一条箭头">连线</button>
+  <button class="btn" id="addFrame" title="在最下面加一个新的大区块">＋ 区块</button>
+  <span class="div"></span>
+  <span class="ctx" id="ctx"></span>
+  <span class="sp"></span>
+  <button class="btn sq" id="undo" aria-label="撤销" title="撤销（⌘Z）">↶</button>
+  <button class="btn sq" id="redo" aria-label="重做" title="重做（⇧⌘Z）">↷</button>
+  <span class="status" id="status" aria-live="polite"></span>
+  <button class="btn" id="histBtn">历史版本</button>
+  <button class="btn" id="doneBtn">退出编辑</button>
+</div>
+
+<main class="vp" id="vp" tabindex="0" role="application" aria-label="看板功能的无限画布：拖动平移，左右方向键翻页">
+  <div class="world" id="world">
+    <div class="layer frames" id="Lf"></div>
+    <div class="layer groups" id="Lg"></div>
+    <svg class="layer wires" id="wires" aria-hidden="true"></svg>
+    <div class="layer nodes" id="Ln"></div>
+    <div class="layer labels" id="Ll"></div>
+  </div>
+  <div class="banner" id="banner" hidden></div>
+  <div class="ov hint" id="hint"></div>
+  <div class="ov zl" id="zl">100%</div>
+  <div class="toast" id="toast" role="status" hidden></div>
+</main>
+
+<footer class="story">
+  <button class="btn" id="prev" aria-label="上一步">‹ 上一步</button>
+  <div class="cap">
+    <b><span id="capNo"></span><span id="capT"></span></b>
+    <span id="capText"></span>
+    <div class="stools" id="stools" hidden>
+      <button class="btn small" id="sView" title="先把画面拖到想要的位置和大小，再点这里">这一步用当前画面</button>
+      <button class="btn small" id="sAdd">＋ 在后面加一步</button>
+      <button class="btn small" id="sDel">删掉这一步</button>
+      <button class="btn small" id="sUp" title="把这一步往前挪一位">← 前移</button>
+      <button class="btn small" id="sDown" title="把这一步往后挪一位">后移 →</button>
+      <label>顶部按钮名<input type="text" id="sChap" maxlength="20" placeholder="留空就不放按钮"></label>
+      <span class="muted">双击上面的文字可以改</span>
+    </div>
+  </div>
+  <button class="btn" id="next" aria-label="下一步">下一步 ›</button>
+</footer>
+
+<dialog id="login">
+  <form method="dialog" id="loginForm">
+    <h2>进入编辑</h2>
+    <label>团队口令<input type="password" id="pw" autocomplete="current-password" required></label>
+    <label>你的名字<span class="muted">（写进历史版本，方便大家知道是谁改的）</span><input type="text" id="nm" maxlength="40" required></label>
+    <p class="err" id="loginErr" hidden></p>
+    <div class="row">
+      <button class="btn" value="cancel" formnovalidate>取消</button>
+      <button class="btn primary" id="loginGo" value="go">进入编辑</button>
+    </div>
+  </form>
+</dialog>
+
+<aside class="hist" id="hist" hidden>
+  <div class="hh"><h2>历史版本</h2><button class="btn sq" id="histClose" aria-label="关闭">×</button></div>
+  <p class="muted">同一个人 10 分钟内的连续修改记成一版。点一版先看看，再决定要不要恢复。</p>
+  <ol id="histList"></ol>
+</aside>
+</body>
+</html>

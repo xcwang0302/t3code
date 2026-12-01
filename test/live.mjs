@@ -1,0 +1,34 @@
+// Read-only check of the live site: renders, tour works, the live channel connects, sign-in enters edit mode. Makes no edits.
+import puppeteer from "puppeteer-core";
+import { readFileSync } from "node:fs";
+const PW = readFileSync(new URL("../.edit-password", import.meta.url), "utf8").trim();
+const b = await puppeteer.launch({ executablePath: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", headless: true, args: ["--host-resolver-rules=MAP kanban.lumioi.com 104.21.23.69"] });
+const errs = [];
+const p = await b.newPage();
+p.on("pageerror", (e) => errs.push(e.message));
+p.on("console", (m) => m.type() === "error" && errs.push(m.text()));
+await p.setViewport({ width: 1440, height: 900 });
+await p.goto("https://kanban.lumioi.com/", { waitUntil: "networkidle0" });
+await p.waitForFunction(() => document.querySelectorAll(".n[data-id]").length > 5);
+const rev0 = await p.evaluate(async () => (await (await fetch("/api/rev")).json()).rev);
+console.log("cards:", await p.$$eval(".n[data-id]", (n) => n.length), "| meta:", await p.$eval("#meta", (e) => e.textContent));
+await p.screenshot({ path: "shots/live-overview.png" });
+await p.click("#chapters .btn:nth-child(3)"); await new Promise((r) => setTimeout(r, 1000));
+console.log("step:", await p.$eval("#capNo", (e) => e.textContent) + await p.$eval("#capT", (e) => e.textContent), "| url", p.url().replace(/^https:\/\/[^/]+/, ""));
+await p.screenshot({ path: "shots/live-flow.png" });
+// Live channel: a second visitor shows up in the first page's head count within a few seconds.
+const n1 = await p.evaluate(() => +(/(\d+) 人在线/.exec(document.querySelector("#meta").textContent) || [0, 0])[1]);
+const q = await b.newPage();
+await q.goto("https://kanban.lumioi.com/", { waitUntil: "domcontentloaded" });
+const live = await p.waitForFunction((n) => +(/(\d+) 人在线/.exec(document.querySelector("#meta").textContent) || [0, 0])[1] > n, { timeout: 15000, polling: 500 }, n1).then(() => true, () => false);
+console.log("live channel:", live ? "ok" : "NOT CONNECTED", "| meta:", await p.$eval("#meta", (e) => e.textContent));
+await q.close();
+await p.click("#editBtn"); await p.waitForSelector("dialog[open]");
+await p.type("#nm", "上线检查"); await p.type("#pw", PW); await p.click("#loginGo");
+await p.waitForFunction(() => !document.querySelector("#ebar").hidden, { timeout: 15000 });
+console.log("edit mode:", await p.$eval("#status", (e) => e.textContent));
+await p.click("#doneBtn"); await p.waitForFunction(() => document.querySelector("#ebar").hidden);
+const rev = await p.evaluate(async () => (await (await fetch("/api/rev")).json()).rev);
+console.log("rev before:", rev0, "after sign-in and exit:", rev, "(a different number means someone else saved meanwhile)", "| console errors:", errs.length ? errs : "none");
+if (!live || errs.length) process.exitCode = 1;
+await b.close();

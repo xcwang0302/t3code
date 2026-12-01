@@ -1,0 +1,6 @@
+.wrangler/
+.dev.vars
+.edit-password
+node_modules/
+test/node_modules/
+test/shots/

@@ -1,0 +1,27 @@
+name = "kanban-lumioi"
+main = "src/worker.js"
+compatibility_date = "2026-04-28"
+account_id = "3f3ef197bec6163ea7271c1f629b26a6"
+workers_dev = false
+routes = [{ pattern = "kanban.lumioi.com", custom_domain = true }]
+
+[assets]
+directory = "public"
+binding = "ASSETS"
+run_worker_first = ["/api/*"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "kanban-lumioi"
+database_id = "7326b71e-7508-4d96-b40a-88449e27160d"
+
+[observability]
+enabled = true
+
+[[durable_objects.bindings]]
+name = "ROOM"
+class_name = "Room"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Room"]
