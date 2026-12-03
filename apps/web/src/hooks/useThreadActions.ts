@@ -31,7 +31,6 @@ import { appAtomRegistry } from "../rpc/atomRegistry";
 import { environmentServerConfigsAtom } from "../state/server";
 import { isScratchProject } from "@t3tools/client-runtime/state/projects";
 import { orchestrationEnvironment } from "../state/orchestration";
-import { projectEnvironment } from "../state/projects";
 import { threadEnvironment } from "../state/threads";
 import { vcsEnvironment } from "../state/vcs";
 import { useNewThreadHandler } from "./useHandleNewThread";
@@ -346,9 +345,6 @@ export function useThreadActions() {
     threadTriagePermitted,
   );
   const markThreadUnread = useMarkThreadUnread();
-  const createProjectFromThread = useAtomCommand(projectEnvironment.createFromThread, {
-    reportFailure: false,
-  });
   const stopThreadSession = useOrchestrationCommand(threadEnvironment.stopSession);
   const removeWorktree = useAtomCommand(vcsEnvironment.removeWorktree, {
     reportFailure: false,
@@ -1074,10 +1070,5 @@ export function useThreadActions() {
     reorderActiveThread,
     markThreadUnread,
     setThreadAutoSettle,
-    turnThreadIntoProject: (target: ScopedThreadRef) =>
-      createProjectFromThread({
-        environmentId: target.environmentId,
-        input: { threadId: target.threadId },
-      }),
   };
 }

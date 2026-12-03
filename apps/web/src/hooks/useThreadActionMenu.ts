@@ -59,6 +59,7 @@ import { buildBoardMenuItem, isBoardMenuId, runBoardMenuAction } from "./boardMe
 import { isThreadWorking } from "@t3tools/client-runtime/state/thread-inbox";
 import { useNewThreadHandler } from "./useHandleNewThread";
 import { useClientSettings } from "./useSettings";
+import { requestTurnThreadIntoProject } from "../state/projectSetup";
 import { canTurnThreadIntoProject, useThreadActions } from "./useThreadActions";
 
 function failureToast(title: string, error: unknown) {
@@ -100,7 +101,6 @@ export function useThreadActionMenu(input: {
     archiveThread,
     deleteThread,
     markThreadUnread,
-    turnThreadIntoProject,
   } = useThreadActions();
   const regenerateThreadTitle = useOrchestrationCommand(threadEnvironment.regenerateTitle, {
     reportFailure: false,
@@ -309,22 +309,9 @@ export function useThreadActionMenu(input: {
         case "share-guest":
           openGuestShareDialog(threadRef);
           return;
-        case "turn-into-project": {
-          const result = await turnThreadIntoProject(threadRef);
-          if (result._tag === "Success") {
-            toastManager.add({
-              type: "success",
-              title: m(msg("Project created")),
-              description: thread.title,
-            });
-          } else if (!isAtomCommandInterrupted(result)) {
-            failureToast(
-              m(msg("Could not turn thread into a project")),
-              squashAtomCommandFailure(result),
-            );
-          }
+        case "turn-into-project":
+          requestTurnThreadIntoProject(threadRef);
           return;
-        }
         case "copy-path": {
           const workspacePath = thread.worktreePath ?? projectCwd;
           if (!workspacePath) {

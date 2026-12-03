@@ -21,9 +21,9 @@ Install Git and authenticate on the machine running your T3 Code server (for rem
 
 ## Start, clone, or publish a project
 
-- **New project**: Run **New project** from the command palette (`Cmd/Ctrl+K`) or **Add Project** to initialize a new Git repo in `~/.t3/projects/<slug>` with a README, icon, and first commit (optionally creating a private GitHub repo).
-- **Clone**: Use **Add Project** to pick a host (enable non-GitHub hosts in **Settings → Source control & issues**) or paste a Git URL or web page URL. Cloning runs in the background so you can draft your first prompt immediately; falls back to HTTPS if SSH auth fails. Enable **Clone into host folders** (**Settings → Threads**, or **Source control** on mobile) for `ghq`-style `<host>/<owner>/<repo>` paths.
-- **Publish**: For a local repo without a remote, **Publish Repository** creates the remote, adds `origin`, and pushes commits.
+- **Add a project**: Click **Add project** in the sidebar, or run it from the command palette (`Cmd/Ctrl+K`). Choose a folder, or type a path to make a new one; the project takes the folder's name. Tick **Create a Git repository** to start a repo in it (skipped when the folder is already inside one); the choice is remembered. A folder that is already a project just opens. On mobile, **New project** creates `~/.t3/projects/<slug>` with a README, icon, and first commit, optionally publishing a private GitHub repo.
+- **Clone**: In **Add project**, click **Clone a repository…** to pick a host (enable non-GitHub hosts in **Settings → Source control & issues**) or paste a Git URL or web page URL. Cloning runs in the background so you can draft your first prompt immediately; falls back to HTTPS if SSH auth fails. Enable **Clone into host folders** (**Settings → Threads**, or **Source control** on mobile) for `ghq`-style `<host>/<owner>/<repo>` paths.
+- **Publish**: For a local repo without a remote, **Publish Repository** in a thread's details card (`Cmd/Ctrl+Shift+B`) creates the remote, adds `origin`, and pushes commits.
 
 ## Review turn changes
 

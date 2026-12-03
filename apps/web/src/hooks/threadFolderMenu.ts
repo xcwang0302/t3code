@@ -1,6 +1,5 @@
 import {
   type EnvironmentThreadFolder,
-  scopedThreadFolderKey,
   threadFolderTree,
 } from "@t3tools/client-runtime/state/thread-folders";
 import {
@@ -19,7 +18,7 @@ import {
   moveThreadsToFolder,
   readEnvironmentSupportsThreadFolders,
   readThreadFolders,
-  requestThreadFolderRename,
+  requestThreadFolderCreate,
 } from "../state/threadFolders";
 
 export type ThreadFolderMenuId =
@@ -113,18 +112,29 @@ export function buildMultiSelectFolderMenuItems(
   ];
 }
 
-async function createFolderAndRename(environmentId: EnvironmentId, threadIds: readonly ThreadId[]) {
+/**
+ * Creates a folder holding `threadIds`. The create takes the first batch; the rest move in
+ * after it, a batch per request. Resolves to the folder's id, or null when it was not created.
+ */
+export async function createThreadFolderWithThreads(input: {
+  readonly environmentId: EnvironmentId;
+  readonly threadIds: readonly ThreadId[];
+  readonly name?: string;
+  readonly workspaceRoot?: string | null;
+}): Promise<ThreadFolderId | null> {
   const id = await createThreadFolder({
-    environmentId,
-    threadIds: threadIds.slice(0, MAX_THREAD_FOLDER_MOVE_THREADS),
+    environmentId: input.environmentId,
+    threadIds: input.threadIds.slice(0, MAX_THREAD_FOLDER_MOVE_THREADS),
+    ...(input.name === undefined ? {} : { name: input.name }),
+    ...(input.workspaceRoot === undefined ? {} : { workspaceRoot: input.workspaceRoot }),
   });
-  if (id === null) return;
+  if (id === null) return null;
   await moveThreadBatches({
-    environmentId,
-    threadIds: threadIds.slice(MAX_THREAD_FOLDER_MOVE_THREADS),
+    environmentId: input.environmentId,
+    threadIds: input.threadIds.slice(MAX_THREAD_FOLDER_MOVE_THREADS),
     folderId: id,
   });
-  requestThreadFolderRename(scopedThreadFolderKey({ environmentId, id }));
+  return id;
 }
 
 export async function moveThreadBatches(input: {
@@ -147,7 +157,8 @@ export function runThreadFolderMenuAction(
 ): boolean {
   const { environmentId, threadIds } = input;
   if (id === "folder:new" || id === "folder:new-from-selection") {
-    void createFolderAndRename(environmentId, threadIds);
+    // The dialog asks for a name and, optionally, the directory the folder works in.
+    requestThreadFolderCreate({ environmentId, threadIds: [...threadIds] });
     return true;
   }
   if (id === "folder:remove") {

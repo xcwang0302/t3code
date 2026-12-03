@@ -163,6 +163,8 @@ export async function createThreadFolder(input: {
   readonly icon?: ProjectIconOverride | null;
   /** Makes it a subfolder of this top-level folder. */
   readonly parentFolderId?: ThreadFolderId;
+  /** The directory new threads from the folder work in. */
+  readonly workspaceRoot?: string | null;
 }): Promise<ThreadFolderId | null> {
   const folderId = ThreadFolderId.make(`folder:${randomUUID()}`);
   const result = await mutateThreadFolders(
@@ -174,6 +176,9 @@ export async function createThreadFolder(input: {
       ...(input.icon === undefined ? {} : { icon: input.icon }),
       ...(input.threadIds.length > 0 ? { threadIds: [...input.threadIds] } : {}),
       ...(input.parentFolderId === undefined ? {} : { parentFolderId: input.parentFolderId }),
+      ...(input.workspaceRoot === undefined || input.workspaceRoot === null
+        ? {}
+        : { workspaceRoot: input.workspaceRoot }),
     },
     m(msg("Could not create folder")),
   );
@@ -192,6 +197,22 @@ export function moveThreadsToFolder(input: {
       ? m(msg("Could not remove from folder"))
       : m(msg("Could not move to folder")),
   );
+}
+
+/** What the New folder dialog makes: a folder in this environment, holding these threads. */
+export interface ThreadFolderCreateRequest {
+  readonly environmentId: EnvironmentId;
+  readonly threadIds: ReadonlyArray<ThreadId>;
+}
+
+/** The New folder dialog is open while this holds a request. */
+export const threadFolderCreateRequestAtom = Atom.make<ThreadFolderCreateRequest | null>(null).pipe(
+  Atom.keepAlive,
+  Atom.withLabel("web-thread-folder-create-request"),
+);
+
+export function requestThreadFolderCreate(request: ThreadFolderCreateRequest | null): void {
+  appAtomRegistry.set(threadFolderCreateRequestAtom, request);
 }
 
 /** Folder ids the inline rename should open on; a header renders its input while its key is here. */

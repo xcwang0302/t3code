@@ -13056,6 +13056,22 @@ it.layer(layerScratchPromotionTest)("turning a No project thread into a project"
     }),
   );
 
+  it.effect("names the project as asked instead of after the thread", () =>
+    Effect.gen(function* () {
+      const promotion = yield* ScratchThreadPromotion.ScratchThreadPromotion;
+      const projects = yield* ProjectService.ProjectService;
+      const { folder, createThread } = yield* setup("renamed");
+      const threadId = yield* createThread("main", folder);
+
+      const { projectId } = yield* promotion.promote({ threadId, title: "Pinball Stats" });
+
+      const project = Option.getOrUndefined(yield* projects.getById(projectId));
+      assert.equal(project?.title, "Pinball Stats");
+      assert.equal(project?.workspaceRoot, folder);
+      assert.equal((yield* shellOf(threadId))?.projectId, projectId);
+    }),
+  );
+
   it.effect("changes nothing while a thread in the folder is busy", () =>
     Effect.gen(function* () {
       const promotion = yield* ScratchThreadPromotion.ScratchThreadPromotion;

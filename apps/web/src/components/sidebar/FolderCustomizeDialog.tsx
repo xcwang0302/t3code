@@ -10,10 +10,7 @@ import {
   projectIconColorClassName,
   projectIconFromDraft,
 } from "../../projectIconOptions";
-import { readLocalApi } from "../../localApi";
-import { usePrimaryEnvironmentId } from "../../state/environments";
-import { useProjects } from "../../state/entities";
-import { findThreadFolderProject } from "../../state/threadFolderLaunch";
+import { addDirectoryAsProject, useCreateGitRepositoryChoice } from "../../state/projectSetup";
 import { mutateThreadFolders } from "../../state/threadFolders";
 import { ProjectIconOverrideGlyph } from "../ProjectFavicon";
 import { ProjectIconPicker } from "../settings/ProjectIconPickerDialog";
@@ -30,6 +27,7 @@ import {
 import { Input } from "../ui/input";
 import { Label } from "../ui/label";
 import { buildFolderUpdate } from "./folderCustomize.logic";
+import { FolderDirectoryField, useFolderDirectoryStatus } from "./FolderDirectoryField";
 import { threadFolderTintClassName } from "./SidebarThreadFolderHeader";
 
 const MAX_NAME_LENGTH = 80;
@@ -125,42 +123,35 @@ function FolderCustomizeBody({
     initialProjectIconDraft(folder.icon, folder.name),
   );
   const [workspaceRoot, setWorkspaceRoot] = useState(folder.workspaceRoot ?? "");
+  const [createGit, setCreateGit] = useCreateGitRepositoryChoice();
   const [saving, setSaving] = useState(false);
-  const primaryEnvironmentId = usePrimaryEnvironmentId();
-  const projects = useProjects();
-  // The native picker browses this machine, so it only fits folders on the local environment.
-  const canPickDirectory =
-    typeof window !== "undefined" &&
-    window.desktopBridge !== undefined &&
-    folder.environmentId === primaryEnvironmentId;
+  const directoryStatus = useFolderDirectoryStatus(folder.environmentId, workspaceRoot);
 
   const icon = hasIcon ? projectIconFromDraft(iconDraft) : null;
   const iconInvalid = hasIcon && icon === null;
-  const update = buildFolderUpdate(folder, { name, icon, workspaceRoot });
-  const typedRoot = workspaceRoot.trim();
-  const rootHasProject =
-    typedRoot === "" ||
-    findThreadFolderProject(
-      { environmentId: folder.environmentId, workspaceRoot: typedRoot },
-      projects,
-    ) !== null;
-
-  const pickDirectory = async () => {
-    const api = readLocalApi();
-    if (!api) return;
-    const picked = await api.dialogs
-      .pickFolder(typedRoot ? { initialPath: typedRoot } : undefined)
-      .catch(() => null);
-    if (picked) setWorkspaceRoot(picked);
-  };
   const nameInvalid = name.trim() === "";
 
   const save = async () => {
+    setSaving(true);
+    let root = workspaceRoot;
+    if (directoryStatus === "new-project") {
+      const added = await addDirectoryAsProject({
+        environmentId: folder.environmentId,
+        directory: workspaceRoot,
+        initializeGit: createGit,
+      });
+      if (added === null) {
+        setSaving(false);
+        return;
+      }
+      root = added.workspaceRoot;
+    }
+    const update = buildFolderUpdate(folder, { name, icon, workspaceRoot: root });
     if (update === null) {
+      setSaving(false);
       onClose();
       return;
     }
-    setSaving(true);
     const result = await mutateThreadFolders(
       folder.environmentId,
       update,
@@ -194,37 +185,16 @@ function FolderCustomizeBody({
             onChange={(event) => setName(event.currentTarget.value)}
           />
         </Field>
-        <Field
-          label={gt("Working directory", { $context: "folder directory field" })}
-          htmlFor="folder-customize-workspace-root"
-        >
-          <div className="flex gap-2">
-            <Input
-              id="folder-customize-workspace-root"
-              className="min-w-0 flex-1"
-              value={workspaceRoot}
-              placeholder={gt("None: threads open in their own project")}
-              spellCheck={false}
-              autoComplete="off"
-              onChange={(event) => setWorkspaceRoot(event.currentTarget.value)}
-            />
-            {canPickDirectory ? (
-              <Button variant="outline" size="sm" onClick={() => void pickDirectory()}>
-                <T>Choose…</T>
-              </Button>
-            ) : null}
-          </div>
-          <p className="text-muted-foreground text-xs">
-            {rootHasProject ? (
-              <T>New threads started from this folder work in this directory.</T>
-            ) : (
-              <T>
-                This directory is not a project yet. Add it as a project before starting threads
-                from this folder.
-              </T>
-            )}
-          </p>
-        </Field>
+        <FolderDirectoryField
+          id="folder-customize-workspace-root"
+          environmentId={folder.environmentId}
+          value={workspaceRoot}
+          status={directoryStatus}
+          createGit={createGit}
+          disabled={saving}
+          onChange={setWorkspaceRoot}
+          onCreateGitChange={setCreateGit}
+        />
         <ProjectIconPicker
           draft={iconDraft}
           onDraftChange={(draft) => {
@@ -252,7 +222,10 @@ function FolderCustomizeBody({
         <Button variant="outline" onClick={onClose} disabled={saving}>
           <T>Cancel</T>
         </Button>
-        <Button onClick={() => void save()} disabled={saving || nameInvalid || iconInvalid}>
+        <Button
+          onClick={() => void save()}
+          disabled={saving || nameInvalid || iconInvalid || directoryStatus === "invalid"}
+        >
           {saving ? <T>Saving…</T> : <T>Save</T>}
         </Button>
       </DialogFooter>

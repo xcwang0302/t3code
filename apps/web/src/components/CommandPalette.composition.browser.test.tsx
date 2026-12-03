@@ -16,26 +16,6 @@ const setup = (deniedScope?: string, sourceControl?: unknown) => {
   scopes.denied = deniedScope;
   scopes.sourceControl = sourceControl;
 };
-const githubAvailable = {
-  versionControlSystems: [],
-  sourceControlProviders: [
-    {
-      kind: "github",
-      label: "GitHub",
-      status: "available",
-      version: { _tag: "None" },
-      installHint: "Install GitHub CLI",
-      detail: { _tag: "None" },
-      auth: {
-        status: "authenticated",
-        account: { _tag: "Some", value: "demo" },
-        host: { _tag: "None" },
-        detail: { _tag: "None" },
-      },
-    },
-  ],
-};
-
 vi.mock("@effect/atom-react", async (original) => ({
   ...(await original<typeof import("@effect/atom-react")>()),
   useAtomValue: (atom: unknown) =>
@@ -55,7 +35,8 @@ vi.mock("../hooks/useSettings", async (original) => ({
 vi.mock("../hooks/useScratchProject", () => ({
   useScratchProject: () => ({ scratchEnvironmentId: () => null }),
 }));
-vi.mock("../hooks/useNewProject", () => ({ useNewProject: () => async () => undefined }));
+const addProjectDialog = vi.hoisted(() => ({ open: vi.fn() }));
+vi.mock("../state/projectSetup", () => ({ openAddProjectDialog: addProjectDialog.open }));
 vi.mock("../hooks/useHandleNewThread", () => ({
   useHandleNewThread: () => ({
     activeDraftThread: null,
@@ -176,7 +157,6 @@ it.each([
     description: /Add.*(Ctrl|⌘) Enter/,
   },
   { step: "repository", source: "Git URL", keys: "", description: /Continue.*Enter/ },
-  { step: "new project", source: "New project", keys: "", description: /Create.*Enter/ },
   {
     step: "permission-blocked folder",
     source: "Local folder",
@@ -220,7 +200,6 @@ it("keeps the caret in place when an edit briefly makes the folder path not a pa
 
 it.each([
   { flow: "Git URL", value: "https://github.com/pingdotgg/t3code.git", submit: "Continue (Enter)" },
-  { flow: "New project", value: "demo-tab-order", submit: /^Create \(/ },
 ])("moves focus from the $flow input to its enabled submit button on Tab", async (step) => {
   await using _screen = await render(<CommandPalette>{null}</CommandPalette>);
   await act(() => openCommandPalette({ open: "add-project" }));
@@ -233,14 +212,13 @@ it.each([
   await expect.element(submit).toHaveFocus();
 });
 
-it("tells screen readers whether a new project will be published", async () => {
-  setup(undefined, githubAvailable);
+it("opens the Add project dialog when asked for a new project", async () => {
+  setup();
+  addProjectDialog.open.mockClear();
   await using _screen = await render(<CommandPalette>{null}</CommandPalette>);
-  await act(() => openCommandPalette({ open: "add-project" }));
-  await page.getByText("New project", { exact: true }).click();
-  await page.getByRole("combobox").fill("demo-project");
-  const option = page.getByRole("option", { name: /Create private repository/ });
-  await expect.element(option).toHaveAttribute("aria-checked", "false");
-  await option.click();
-  await expect.element(option).toHaveAttribute("aria-checked", "true");
+  await act(() => openCommandPalette());
+  await page.getByRole("combobox").fill("new project");
+  await page.getByRole("option", { name: "Add project" }).click();
+  expect(addProjectDialog.open).toHaveBeenCalledTimes(1);
+  await expect.element(page.getByRole("combobox")).not.toBeInTheDocument();
 });

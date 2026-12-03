@@ -40,6 +40,8 @@ export class ScratchThreadPromotion extends Context.Service<
      */
     readonly promote: (input: {
       readonly threadId: ThreadId;
+      /** The project's name; the thread's title when left out. */
+      readonly title?: string;
     }) => Effect.Effect<{ readonly projectId: ProjectId }, ScratchThreadPromotionError>;
   }
 >()("t3/project/ScratchThreadPromotion") {}
@@ -112,7 +114,7 @@ const make = Effect.gen(function* () {
 
     return yield* Effect.uninterruptible(
       Effect.gen(function* () {
-        const projectId = yield* createProject(thread.title, folder);
+        const projectId = yield* createProject(input.title ?? thread.title, folder);
         yield* scheduledTasks
           .moveThreadTasks({ threadIds: [...moveSet.keys()], projectId })
           .pipe(Effect.mapError(fail("Could not move the thread's scheduled tasks.")));

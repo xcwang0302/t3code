@@ -6,10 +6,11 @@ import {
   createThreadFolder,
   moveThreadsToFolder,
   readThreadFolders,
-  requestThreadFolderRename,
+  requestThreadFolderCreate,
 } from "../state/threadFolders";
 
 import {
+  createThreadFolderWithThreads,
   isThreadFolderMenuId,
   moveToFolderMenuItem,
   runThreadFolderMenuAction,
@@ -19,7 +20,7 @@ vi.mock("../state/threadFolders", () => ({
   createThreadFolder: vi.fn(),
   moveThreadsToFolder: vi.fn(),
   readThreadFolders: vi.fn(),
-  requestThreadFolderRename: vi.fn(),
+  requestThreadFolderCreate: vi.fn(),
   readEnvironmentSupportsThreadFolders: vi.fn(),
 }));
 
@@ -111,7 +112,43 @@ it("pins threads already in the chosen folder so auto-filing leaves them there",
   );
 });
 
-it.each(["folder:new", "folder:new-from-selection", "folder:id:b", "folder:remove"])(
+it.each(["folder:new", "folder:new-from-selection"])(
+  "opens the New folder dialog with every selected thread for %s, creating nothing yet",
+  (action) => {
+    vi.clearAllMocks();
+    const threadIds = Array.from({ length: 205 }, (_, index) => ThreadId.make(`thread:${index}`));
+    expect(runThreadFolderMenuAction(action, { environmentId, threadIds })).toBe(true);
+    expect(requestThreadFolderCreate).toHaveBeenCalledWith({ environmentId, threadIds });
+    expect(createThreadFolder).not.toHaveBeenCalled();
+    expect(moveThreadsToFolder).not.toHaveBeenCalled();
+  },
+);
+
+it("creates a folder for a large selection in batches, with its directory", async () => {
+  vi.clearAllMocks();
+  const target = folder("b", []);
+  vi.mocked(createThreadFolder).mockResolvedValue(target.id);
+  vi.mocked(moveThreadsToFolder).mockResolvedValue({ folders: [target] });
+  const threadIds = Array.from({ length: 205 }, (_, index) => ThreadId.make(`thread:${index}`));
+  const id = await createThreadFolderWithThreads({
+    environmentId,
+    threadIds,
+    name: "Clients",
+    workspaceRoot: "/code/clients",
+  });
+  expect(id).toBe(target.id);
+  const created = vi.mocked(createThreadFolder).mock.calls;
+  expect(created).toHaveLength(1);
+  expect(created[0]?.[0]).toMatchObject({ name: "Clients", workspaceRoot: "/code/clients" });
+  const batches = [
+    ...created.map(([input]) => input.threadIds),
+    ...vi.mocked(moveThreadsToFolder).mock.calls.map(([input]) => input.threadIds),
+  ];
+  expect(batches.map((ids) => ids.length)).toEqual([100, 100, 5]);
+  expect(batches.flat()).toEqual(threadIds);
+});
+
+it.each(["folder:id:b", "folder:remove"])(
   "batches a large selection for %s without creating extra folders",
   async (action) => {
     vi.clearAllMocks();
@@ -121,13 +158,11 @@ it.each(["folder:new", "folder:new-from-selection", "folder:id:b", "folder:remov
     vi.mocked(moveThreadsToFolder).mockResolvedValue({ folders: [target] });
     const threadIds = Array.from({ length: 205 }, (_, index) => ThreadId.make(`thread:${index}`));
     expect(runThreadFolderMenuAction(action, { environmentId, threadIds })).toBe(true);
-    const createsFolder = action === "folder:new" || action === "folder:new-from-selection";
     await vi.waitFor(() => {
-      expect(moveThreadsToFolder).toHaveBeenCalledTimes(createsFolder ? 2 : 3);
-      if (createsFolder) expect(requestThreadFolderRename).toHaveBeenCalledTimes(1);
+      expect(moveThreadsToFolder).toHaveBeenCalledTimes(3);
     });
     const created = vi.mocked(createThreadFolder).mock.calls;
-    expect(created).toHaveLength(createsFolder ? 1 : 0);
+    expect(created).toHaveLength(0);
     const batches = [
       ...created.map(([input]) => input.threadIds),
       ...vi.mocked(moveThreadsToFolder).mock.calls.map(([input]) => input.threadIds),

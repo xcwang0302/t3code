@@ -27,3 +27,24 @@ export function buildFolderUpdate(
   };
   return Object.keys(update).length > 2 ? update : null;
 }
+
+/** A path the server can place without a base: absolute, or under the home folder. */
+function isFullDirectoryPath(value: string): boolean {
+  return /^(?:\/|~(?:[\\/]|$)|[A-Za-z]:[\\/]|\\\\)/.test(value.trim());
+}
+
+/**
+ * What a folder's directory field holds: nothing, a path to fix, a project's directory, or a
+ * directory that is added as a project when the folder is saved.
+ */
+export type FolderDirectoryStatus = "none" | "invalid" | "project" | "new-project";
+
+export function folderDirectoryStatus(input: {
+  readonly directory: string;
+  readonly hasProject: boolean;
+}): FolderDirectoryStatus {
+  const directory = input.directory.trim();
+  if (directory === "") return "none";
+  if (input.hasProject) return "project";
+  return isFullDirectoryPath(directory) ? "new-project" : "invalid";
+}

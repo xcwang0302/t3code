@@ -14,7 +14,7 @@ Threads don't require a project. Pick **No project** (or press `mod+alt+n` on we
 
 - Deleting a scratch thread leaves its folder on disk.
 - Git branch, worktree, and diff controls are hidden (and scratch threads are unavailable if your T3 data directory itself is inside a Git repo).
-- Choose **Turn into project** from the thread menu to promote the folder into a real project in place, then **Initialize Git** if needed.
+- Choose **Turn into project** from the thread menu to promote the folder into a real project in place. Name the project, and tick **Create a Git repository** to start a repo in it; otherwise use **Initialize Git** later.
 
 ### Start in the background and multi-model runs
 
@@ -100,16 +100,20 @@ Ask a quick side question about a thread without polluting its history. A side c
 Folders group threads from one environment. They show above **Pinned** and work the same on
 every device connected to that environment.
 
-To make a folder, right-click empty space in the sidebar and choose **New folder**, open a
-thread's menu and choose **Move to folder → New folder…**, or press `mod+g` on the open thread.
-To start one from several threads, select them and right-click → **New folder from selection**.
-Type the name right away, or double-click a folder later to rename it. Drag a thread onto a folder
+To make a folder, right-click empty space in the sidebar and choose **New folder…**, or open a
+thread's menu and choose **Move to folder → New folder…**. To start one from several threads,
+select them and right-click → **New folder from selection**. Name the folder and, if you like,
+give it a working directory, typed or chosen: new threads started from the folder work there. A
+directory that is not a project yet is added as one, and created if it is missing; tick **Create a
+Git repository** to start a repo in it. Without a directory, the folder only groups threads.
+Press `mod+g` on the open thread to put it in a new folder at once and type the name. Double-click
+a folder later to rename it. Drag a thread onto a folder
 to file it, or drag it onto a loose thread to take it out. Press `mod+g` again, or choose
 **Remove from folder**, to do the same from the keyboard or menu. Drag a folder to reorder it.
 
 A folder holds all of its threads, including pinned, snoozed, and settled ones, so they collapse
-with it. Choose **Customize…** in its menu to set an icon (any Lucide icon, an emoji, or letters)
-and a color. Hover a folder and click the check to settle every thread in it. When every thread in
+with it. Choose **Customize…** in its menu to set an icon (any Lucide icon, an emoji, or letters),
+a color, and its working directory. Hover a folder and click the check to settle every thread in it. When every thread in
 a folder is settled, the folder moves to **Settled**, collapsed, still holding its threads; click
 the undo arrow to bring it back. **Delete folder** asks whether to keep its threads, which move
 back to your thread list, or to delete them too. To show folders as tab groups, with a colored
