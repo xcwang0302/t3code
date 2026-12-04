@@ -27,8 +27,13 @@ interface BoardUiState {
    */
   readonly cardPaths: Readonly<Record<string, ReadonlyArray<BoardCardKey>>>;
   readonly selectedDay: string | null;
-  /** A project key ("environmentId:projectId"), "none" for unfiled cards, or null for all. */
+  /** The page's: a project key ("environmentId:projectId"), "none" for unfiled cards, or null for all. */
   readonly projectFilter: string | null;
+  /**
+   * The project filter picked in a thread's panel, by `boardPathKey`. A panel not here shows its
+   * thread's own project; see `panelProjectFilter`.
+   */
+  readonly panelProjectFilters: Readonly<Record<string, string | null>>;
   /** A module key ("environmentId:moduleId"), or null for all. */
   readonly moduleFilter: string | null;
   readonly showArchive: boolean;
@@ -55,6 +60,7 @@ interface BoardUiState {
   ) => void;
   selectDay: (day: string | null) => void;
   setProjectFilter: (filter: string | null) => void;
+  setPanelProjectFilter: (pathKey: string, filter: string | null) => void;
   setModuleFilter: (filter: string | null) => void;
   setShowArchive: (show: boolean) => void;
   setShowOlderDone: (show: boolean) => void;
@@ -69,6 +75,7 @@ export const useBoardUiStore = create<BoardUiState>((set) => ({
   cardPaths: {},
   selectedDay: null,
   projectFilter: null,
+  panelProjectFilters: {},
   moduleFilter: null,
   showArchive: false,
   showOlderDone: false,
@@ -92,6 +99,10 @@ export const useBoardUiStore = create<BoardUiState>((set) => ({
     })),
   selectDay: (day) => set({ selectedDay: day }),
   setProjectFilter: (filter) => set({ projectFilter: filter }),
+  setPanelProjectFilter: (pathKey, filter) =>
+    set((state) => ({
+      panelProjectFilters: { ...state.panelProjectFilters, [pathKey]: filter },
+    })),
   setModuleFilter: (filter) => set({ moduleFilter: filter }),
   setShowArchive: (show) => set({ showArchive: show }),
   setShowOlderDone: (show) => set({ showOlderDone: show }),
