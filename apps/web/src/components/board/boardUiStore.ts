@@ -31,8 +31,13 @@ interface BoardUiState {
   /** The tab each thread's panel shows, by `boardPathKey`; one never chosen shows the columns. */
   readonly panelViews: Readonly<Record<string, BoardViewTab>>;
   readonly selectedDay: string | null;
-  /** A project key ("environmentId:projectId"), "none" for unfiled cards, or null for all. */
+  /** The page's: a project key ("environmentId:projectId"), "none" for unfiled cards, or null for all. */
   readonly projectFilter: string | null;
+  /**
+   * The project filter picked in a thread's panel, by `boardPathKey`. A panel not here shows its
+   * thread's own project; see `panelProjectFilter`.
+   */
+  readonly panelProjectFilters: Readonly<Record<string, string | null>>;
   /** A module key ("environmentId:moduleId"), or null for all. */
   readonly moduleFilter: string | null;
   readonly showArchive: boolean;
@@ -60,6 +65,7 @@ interface BoardUiState {
   setPanelView: (pathKey: string, view: BoardViewTab) => void;
   selectDay: (day: string | null) => void;
   setProjectFilter: (filter: string | null) => void;
+  setPanelProjectFilter: (pathKey: string, filter: string | null) => void;
   setModuleFilter: (filter: string | null) => void;
   setShowArchive: (show: boolean) => void;
   setShowOlderDone: (show: boolean) => void;
@@ -75,6 +81,7 @@ export const useBoardUiStore = create<BoardUiState>((set) => ({
   panelViews: {},
   selectedDay: null,
   projectFilter: null,
+  panelProjectFilters: {},
   moduleFilter: null,
   showArchive: false,
   showOlderDone: false,
@@ -100,6 +107,10 @@ export const useBoardUiStore = create<BoardUiState>((set) => ({
     set((state) => ({ panelViews: { ...state.panelViews, [pathKey]: view } })),
   selectDay: (day) => set({ selectedDay: day }),
   setProjectFilter: (filter) => set({ projectFilter: filter }),
+  setPanelProjectFilter: (pathKey, filter) =>
+    set((state) => ({
+      panelProjectFilters: { ...state.panelProjectFilters, [pathKey]: filter },
+    })),
   setModuleFilter: (filter) => set({ moduleFilter: filter }),
   setShowArchive: (show) => set({ showArchive: show }),
   setShowOlderDone: (show) => set({ showOlderDone: show }),

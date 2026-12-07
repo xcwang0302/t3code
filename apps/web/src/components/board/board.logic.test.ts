@@ -2,12 +2,15 @@ import { BoardCardId, type BoardCard } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  boardProjectFilterOf,
   checklistProgress,
   columnOrderAfterDrop,
   daysUntil,
   dueState,
   monthGrid,
+  NO_PROJECT_FILTER,
   orderColumn,
+  panelProjectFilter,
 } from "./board.logic";
 
 const card = (id: string, fields: Partial<BoardCard> = {}): BoardCard => ({
@@ -101,5 +104,36 @@ describe("checklists", () => {
     ].join("\n");
     expect(checklistProgress(details)).toEqual({ done: 1, total: 3 });
     expect(checklistProgress("no boxes")).toBeNull();
+  });
+});
+
+describe("which project a board shows", () => {
+  const scratch = new Set(["env:scratch"]);
+
+  it("files a card under its project, and one without a project under none", () => {
+    expect(boardProjectFilterOf({ environmentId: "env", projectId: "shop" }, scratch)).toBe(
+      "env:shop",
+    );
+    expect(boardProjectFilterOf({ environmentId: "env", projectId: null }, scratch)).toBe(
+      NO_PROJECT_FILTER,
+    );
+  });
+
+  it("files a card from a session without a project under none too", () => {
+    expect(boardProjectFilterOf({ environmentId: "env", projectId: "scratch" }, scratch)).toBe(
+      NO_PROJECT_FILTER,
+    );
+    // The same project id on another machine is another project.
+    expect(boardProjectFilterOf({ environmentId: "other", projectId: "scratch" }, scratch)).toBe(
+      "other:scratch",
+    );
+  });
+
+  it("opens a thread's panel on the thread's project until the user picks another", () => {
+    expect(panelProjectFilter({}, "thread:a", "env:shop")).toBe("env:shop");
+    expect(panelProjectFilter({ "thread:a": "env:blog" }, "thread:a", "env:shop")).toBe("env:blog");
+    // Picking every project is a choice too, and only that thread's panel keeps it.
+    expect(panelProjectFilter({ "thread:a": null }, "thread:a", "env:shop")).toBeNull();
+    expect(panelProjectFilter({ "thread:a": null }, "thread:b", "env:shop")).toBe("env:shop");
   });
 });

@@ -136,3 +136,35 @@ export function columnOrderAfterDrop(
   ids.splice(at, 0, movedId);
   return ids;
 }
+
+/** A project filter that is not a project: the cards filed under none. */
+export const NO_PROJECT_FILTER = "none";
+
+export const boardProjectKey = (environmentId: string, projectId: string) =>
+  `${environmentId}:${projectId}`;
+
+/**
+ * The filter a card, or a thread's panel, belongs under: its project's key, or
+ * `NO_PROJECT_FILTER`. A session without a project runs in the scratch project, so its cards sit
+ * with those filed under none.
+ */
+export function boardProjectFilterOf(
+  item: { readonly environmentId: string; readonly projectId: string | null },
+  scratchProjectKeys: ReadonlySet<string>,
+): string {
+  if (item.projectId === null) return NO_PROJECT_FILTER;
+  const key = boardProjectKey(item.environmentId, item.projectId);
+  return scratchProjectKeys.has(key) ? NO_PROJECT_FILTER : key;
+}
+
+/**
+ * The project filter of a thread's panel: what the user picked there (null for every project),
+ * else the thread's own project, so each project opens on its own cards.
+ */
+export function panelProjectFilter(
+  picked: Readonly<Record<string, string | null>>,
+  pathKey: string,
+  home: string | null,
+): string | null {
+  return Object.hasOwn(picked, pathKey) ? (picked[pathKey] ?? null) : home;
+}

@@ -63,3 +63,13 @@ describe("each thread's panel", () => {
     expect(views["thread:g"]).toBeUndefined();
   });
 });
+
+describe("the project picked in a thread's panel", () => {
+  it("stays with that panel, apart from the page's and other threads'", () => {
+    useBoardUiStore.getState().setPanelProjectFilter("thread:a", "env:shop");
+    useBoardUiStore.getState().setPanelProjectFilter("thread:b", null);
+    const state = useBoardUiStore.getState();
+    expect(state.panelProjectFilters).toEqual({ "thread:a": "env:shop", "thread:b": null });
+    expect(state.projectFilter).toBeNull();
+  });
+});

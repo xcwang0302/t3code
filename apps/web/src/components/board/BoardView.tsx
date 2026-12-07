@@ -10,7 +10,7 @@ import {
   useSensors,
 } from "@dnd-kit/core";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
-import type { BoardColumn, ScopedThreadRef } from "@t3tools/contracts";
+import type { BoardColumn, ProjectId, ScopedThreadRef } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import { useGT } from "gt-react";
 import {
@@ -39,7 +39,7 @@ import {
   useBoard,
 } from "../../state/board";
 import { usePrimaryEnvironmentId } from "../../state/environments";
-import { useProjects } from "../../state/entities";
+import { useProjects, useQuietThreadShells } from "../../state/entities";
 import { useAllSideTasks } from "../../state/threadSideTasks";
 import { THREAD_CONTEXT_DROP_EVENT, threadContextDropTargetProps } from "../chat/threadContextDrag";
 import type { ThreadContextDropRef } from "../chat/threadContextDrop.logic";
@@ -57,11 +57,15 @@ import {
 } from "../ui/menu";
 import {
   BOARD_COLUMN_ORDER,
+  boardProjectFilterOf,
+  boardProjectKey as projectKey,
   columnOrderAfterDrop,
   dayKey,
   dueState,
   isRecentlyDone,
+  NO_PROJECT_FILTER,
   orderColumn,
+  panelProjectFilter,
 } from "./board.logic";
 import { BoardCalendar } from "./BoardCalendar";
 import { BoardCardDetail } from "./BoardCardDetail";
@@ -83,8 +87,6 @@ import {
   useBoardUiStore,
 } from "./boardUiStore";
 import { BOARD_COLUMN_DOT, useBoardColumnLabels } from "./useBoardColumnLabels";
-
-const projectKey = (environmentId: string, projectId: string) => `${environmentId}:${projectId}`;
 
 const BoardPageViewSchema = Schema.Literals(["today", "board", "timeline", "decisions"]);
 
@@ -172,17 +174,21 @@ function ColumnDropArea({
 export function BoardView({
   layout,
   thread = null,
+  threadProjectId = null,
   onOpenThread,
 }: {
   readonly layout: "page" | "panel";
   /** The thread a panel sits beside: its open card is its own, starting on the thread's card. */
   readonly thread?: ScopedThreadRef | null;
+  /** That thread's project: the panel opens on its cards. */
+  readonly threadProjectId?: ProjectId | null;
   readonly onOpenThread: (ref: ScopedThreadRef) => void;
 }) {
   const gt = useGT();
   const board = useBoard();
   const projects = useProjects();
   const sideTasks = useAllSideTasks();
+  const threadShells = useQuietThreadShells();
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const columnLabels = useBoardColumnLabels();
   const nowMinute = useNowMinute();
@@ -236,12 +242,26 @@ export function BoardView({
       : (board.cards.find(
           (entry) => entry.environmentId === card.environmentId && entry.id === card.parentCardId,
         )?.moduleId ?? null);
+  const scratchProjectKeys = new Set(
+    projects.flatMap((project) =>
+      project.isScratch ? [projectKey(project.environmentId, project.id)] : [],
+    ),
+  );
+  const filterOf = (item: { readonly environmentId: string; readonly projectId: string | null }) =>
+    boardProjectFilterOf(item, scratchProjectKeys);
+  // The page shows every project until one is picked. A thread's panel shows the thread's own.
+  const homeFilter =
+    layout === "panel" && thread !== null && threadProjectId !== null
+      ? filterOf({ environmentId: thread.environmentId, projectId: threadProjectId })
+      : null;
+  const projectFilter =
+    layout === "panel"
+      ? panelProjectFilter(ui.panelProjectFilters, pathKey, homeFilter)
+      : ui.projectFilter;
+  const setProjectFilter = (filter: string | null) =>
+    layout === "panel" ? ui.setPanelProjectFilter(pathKey, filter) : ui.setProjectFilter(filter);
   const matchesProject = (card: EnvironmentBoardCard) =>
-    (ui.projectFilter === null ||
-      (ui.projectFilter === "none"
-        ? card.projectId === null
-        : card.projectId !== null &&
-          projectKey(card.environmentId, card.projectId) === ui.projectFilter)) &&
+    (projectFilter === null || filterOf(card) === projectFilter) &&
     (ui.moduleFilter === null ||
       `${card.environmentId}:${moduleOf(card) ?? ""}` === ui.moduleFilter);
   const liveModules = board.modules.filter((module) => module.archivedAt === null);
@@ -266,35 +286,48 @@ export function BoardView({
   const recentDone = doneCards.filter((card) => isRecentlyDone(card, now));
   const olderDoneCount = doneCards.length - recentDone.length;
 
+  // The panel's own project comes first and stays, cards or not, so there is a way back to it.
   const filterChips = [
     ...new Map(
-      live.flatMap((card) => {
-        if (card.projectId === null) return [];
-        const key = projectKey(card.environmentId, card.projectId);
-        const project = projectsByKey.get(key);
+      [...(homeFilter === null ? [] : [homeFilter]), ...live.map(filterOf)].flatMap((key) => {
+        const project = key === NO_PROJECT_FILTER ? undefined : projectsByKey.get(key);
         return project ? [[key, project] as const] : [];
       }),
     ).entries(),
   ];
-  const hasUnfiled = live.some((card) => card.projectId === null);
+  const hasUnfiled =
+    homeFilter === NO_PROJECT_FILTER || live.some((card) => filterOf(card) === NO_PROJECT_FILTER);
 
   const takenSideTasks = new Set(
     board.cards.flatMap((card) => (card.sideTaskId === null ? [] : [card.sideTaskId])),
   );
-  const suggestions = sideTasks.filter(
-    (task) =>
-      task.status === "pending" &&
-      !takenSideTasks.has(task.id) &&
-      board.environmentIds.includes(task.environmentId),
+  const threadProjects = new Map(
+    threadShells.map((shell) => [`${shell.environmentId}:${shell.id}`, shell.projectId]),
   );
+  // Under a project, only what its own threads suggested.
+  const suggestions = sideTasks.filter((task) => {
+    if (
+      task.status !== "pending" ||
+      takenSideTasks.has(task.id) ||
+      !board.environmentIds.includes(task.environmentId)
+    ) {
+      return false;
+    }
+    if (projectFilter === null) return true;
+    const projectId = threadProjects.get(`${task.environmentId}:${task.threadId}`);
+    return (
+      projectId !== undefined &&
+      filterOf({ environmentId: task.environmentId, projectId }) === projectFilter
+    );
+  });
 
   const overdueCount = inScope.filter((card) => dueState(card, today) === "overdue").length;
   const reviewCount = inScope.filter((card) => card.column === "review").length;
   const doingCount = inScope.filter((card) => card.column === "doing").length;
 
   const filteredProject =
-    ui.projectFilter !== null && ui.projectFilter !== "none"
-      ? (projectsByKey.get(ui.projectFilter) ?? null)
+    projectFilter !== null && projectFilter !== NO_PROJECT_FILTER
+      ? (projectsByKey.get(projectFilter) ?? null)
       : null;
   const createEnvironmentId =
     filteredProject?.environmentId ??
@@ -492,14 +525,14 @@ export function BoardView({
         );
       })}
       {liveModules.length > 0 ? <span aria-hidden className="mx-0.5 h-4 w-px bg-border" /> : null}
-      <FilterChip active={ui.projectFilter === null} onClick={() => ui.setProjectFilter(null)}>
+      <FilterChip active={projectFilter === null} onClick={() => setProjectFilter(null)}>
         {gt("All", { $context: "board filter showing every project" })}
       </FilterChip>
       {filterChips.map(([key, project]) => (
         <FilterChip
           key={key}
-          active={ui.projectFilter === key}
-          onClick={() => ui.setProjectFilter(ui.projectFilter === key ? null : key)}
+          active={projectFilter === key}
+          onClick={() => setProjectFilter(projectFilter === key ? null : key)}
         >
           <ProjectDot name={project.title} />
           {project.title}
@@ -507,8 +540,10 @@ export function BoardView({
       ))}
       {hasUnfiled ? (
         <FilterChip
-          active={ui.projectFilter === "none"}
-          onClick={() => ui.setProjectFilter(ui.projectFilter === "none" ? null : "none")}
+          active={projectFilter === NO_PROJECT_FILTER}
+          onClick={() =>
+            setProjectFilter(projectFilter === NO_PROJECT_FILTER ? null : NO_PROJECT_FILTER)
+          }
         >
           {gt("No project")}
         </FilterChip>
@@ -720,7 +755,7 @@ export function BoardView({
     ) : null;
 
   const suggestionsBlock =
-    ui.selectedDay === null && ui.projectFilter === null ? (
+    ui.selectedDay === null ? (
       <BoardSuggestions tasks={suggestions} onOpenThread={onOpenThread} />
     ) : null;
 
