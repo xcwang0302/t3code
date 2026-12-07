@@ -61,7 +61,7 @@ const member = (id: LanGroupMemberId, name: string, ai: boolean): LanGroupMember
   client: "desktop",
   online: true,
   joinedAt: AT,
-  ai: ai ? { status: "idle" } : null,
+  ai: ai ? { status: "idle", projects: [] } : null,
 });
 
 const task = (
@@ -83,6 +83,7 @@ const task = (
   round: 0,
   returnReason: null,
   progress: null,
+  project: null,
   sourceMessageId: null,
   createdAt: AT,
   updatedAt: AT,
@@ -106,6 +107,7 @@ const jobFor = (fields: Partial<LanGroupJob> = {}): LanGroupJob => ({
   },
   returnReason: null,
   baseBranch: "lan/export-excel",
+  project: null,
   offeredAt: AT,
   ...fields,
 });
@@ -122,6 +124,8 @@ const message = (
   mentions,
   replyTo: null,
   card: null,
+  attachments: [],
+  aiProjects: [],
   createdAt: AT,
   updatedAt: AT,
 });
@@ -144,7 +148,7 @@ function makeWorld() {
       name: "导出改造小组",
       ownerMemberId: OWNER,
       createdAt: AT,
-      groupAi: { projectLabel: "数据导出服务", directCommanders: [] },
+      groupAi: { projectLabel: "数据导出服务", projects: [], directCommanders: [] },
     } as LanGroupInfo,
     members: [
       member(OWNER, "张三", false),
@@ -172,6 +176,11 @@ function makeWorld() {
     /** Launches hang after creating their thread, as if the server stopped right there. */
     launchHangs: null as Deferred.Deferred<void> | null,
     threadsByCommand: new Map<string, string>(),
+    /** Projects on this machine, by id. */
+    projectTitles: new Map<string, string>([
+      [PROJECT, "数据导出服务"],
+      ["project-docs", "文档站"],
+    ]),
   };
   const reports = () =>
     world.sent.flatMap((command) => (command.type === "job.report" ? [command.report] : []));
@@ -181,6 +190,12 @@ function makeWorld() {
       isHosted: () => Effect.succeed(world.hosted),
       getGroup: () => Effect.sync(() => world.group),
       getGroupAiProjectId: () => Effect.sync(() => world.groupAiProject),
+      getGroupAiProjects: () =>
+        Effect.sync(() =>
+          world.groupAiProject === null
+            ? []
+            : [{ id: world.groupAiProject, label: "数据导出服务" }],
+        ),
       listMembers: () => Effect.sync(() => world.members),
       ownerMemberId: () => Effect.succeed(OWNER),
       publish: (_groupId, event, options) =>
@@ -195,6 +210,8 @@ function makeWorld() {
             mentions: input.mentions ?? [],
             replyTo: input.replyTo ?? null,
             card: input.card ?? null,
+            attachments: input.attachments ?? [],
+            aiProjects: input.aiProjects ?? [],
             createdAt: AT,
             updatedAt: AT,
           };
@@ -245,13 +262,18 @@ function makeWorld() {
             assignee: input.assignee,
             requestedBy: input.requestedBy,
             sourceMessageId: input.sourceMessageId,
+            project: input.project ?? null,
           });
           world.tasks.set(created.id, created);
           return created;
         }),
-      applyProgress: (_groupId, taskId, progress) =>
+      applyProgress: (_groupId, taskId, progress, project) =>
         Effect.sync(() => {
-          const updated = { ...world.tasks.get(taskId)!, progress };
+          const updated = {
+            ...world.tasks.get(taskId)!,
+            progress,
+            ...(project === undefined ? {} : { project }),
+          };
           world.tasks.set(taskId, updated);
           world.applied.push(progress);
           return updated;
@@ -367,6 +389,7 @@ function makeWorld() {
             startFromOrigin: true,
           },
         }),
+      projectTitle: (projectId) => Effect.succeed(world.projectTitles.get(projectId) ?? null),
     }),
     NodeServices.layer,
   );
@@ -429,7 +452,7 @@ it.effect("asks before working for someone not on my list, and a decline starts 
   run(({ world, reports }) =>
     Effect.gen(function* () {
       const ai = yield* buildAi;
-      yield* ai.personal.update({ enabled: true, projectId: PROJECT, autoAcceptFrom: [] });
+      yield* ai.personal.update({ enabled: true, projectIds: [PROJECT], autoAcceptFrom: [] });
       const job = jobFor();
       yield* ai.jobs.receive(GROUP, { type: "job.offered", job });
       yield* ai.drain;
@@ -459,7 +482,7 @@ it.effect("starts a job once however often it is offered, and follows it after a
       const job = jobFor();
       const firstRun = yield* Scope.make();
       const first = yield* buildAi.pipe(Scope.provide(firstRun));
-      yield* first.personal.update({ enabled: true, projectId: PROJECT, autoAcceptFrom: [] });
+      yield* first.personal.update({ enabled: true, projectIds: [PROJECT], autoAcceptFrom: [] });
       yield* first.jobs.receive(GROUP, { type: "job.offered", job });
       yield* first.drain;
       yield* first.personal.decide({ jobId: job.id, decision: "accept" });
@@ -482,6 +505,7 @@ it.effect("starts a job once however often it is offered, and follows it after a
         type: "ai.presence",
         offered: true,
         status: "working",
+        projects: [{ id: PROJECT, label: "数据导出服务" }],
       });
       yield* Scope.close(firstRun, Exit.void);
 
@@ -501,6 +525,7 @@ it.effect("starts a job once however often it is offered, and follows it after a
         checks: "none",
         branch: "lan/export-tests",
         summary: "Added the three test groups.",
+        project: { id: PROJECT, label: "数据导出服务" },
         seq: 3,
       } satisfies LanGroupJobReport);
       assert.strictEqual((yield* stateOf(second))?.requests[0]?.status, "awaiting-review");
@@ -514,7 +539,7 @@ it.effect("starts at once for people on my list and reports the pull request as 
       const ai = yield* buildAi;
       yield* ai.personal.update({
         enabled: true,
-        projectId: PROJECT,
+        projectIds: [PROJECT],
         autoAcceptFrom: [
           { groupId: GROUP, memberId: OWNER, name: "张三", groupName: "导出改造小组" },
         ],
@@ -550,6 +575,7 @@ it.effect("starts at once for people on my list and reports the pull request as 
         checks: "pending",
         branch: "lan/export-tests",
         summary: null,
+        project: { id: PROJECT, label: "数据导出服务" },
         seq: 2,
       });
 
@@ -575,12 +601,14 @@ it.effect("starts at once for people on my list and reports the pull request as 
         checks: "passing",
         branch: "lan/export-tests",
         summary: "三组测试都加好了。",
+        project: { id: PROJECT, label: "数据导出服务" },
         seq: 4,
       });
       assert.deepStrictEqual(world.sent.at(-1), {
         type: "ai.presence",
         offered: true,
         status: "idle",
+        projects: [{ id: PROJECT, label: "数据导出服务" }],
       });
     }),
   ),
@@ -592,7 +620,7 @@ it.effect("continues a returned task in the thread of its last round", () =>
       const ai = yield* buildAi;
       yield* ai.personal.update({
         enabled: true,
-        projectId: PROJECT,
+        projectIds: [PROJECT],
         autoAcceptFrom: [
           { groupId: GROUP, memberId: OWNER, name: "张三", groupName: "导出改造小组" },
         ],
@@ -628,6 +656,7 @@ it.effect("continues a returned task in the thread of its last round", () =>
         checks: "none",
         branch: "lan/export-tests",
         summary: null,
+        project: { id: PROJECT, label: "数据导出服务" },
         seq: 2,
       });
     }),
@@ -879,7 +908,7 @@ it.effect("takes only jobs for an AI this machine runs", () =>
   run(({ world }) =>
     Effect.gen(function* () {
       const ai = yield* buildAi;
-      yield* ai.personal.update({ enabled: true, projectId: PROJECT, autoAcceptFrom: [] });
+      yield* ai.personal.update({ enabled: true, projectIds: [PROJECT], autoAcceptFrom: [] });
       // The group AI runs on the host only.
       yield* ai.jobs.receive(GROUP, {
         type: "job.offered",
@@ -904,7 +933,7 @@ it.effect("does not start a job my rules took once the switch or the rules say n
       const ai = yield* buildAi;
       yield* ai.personal.update({
         enabled: true,
-        projectId: null,
+        projectIds: [],
         autoAcceptFrom: [ZHANGSAN_ENTRY],
       });
       const job = jobFor();
@@ -914,14 +943,14 @@ it.effect("does not start a job my rules took once the switch or the rules say n
 
       yield* ai.personal.update({
         enabled: false,
-        projectId: PROJECT,
+        projectIds: [PROJECT],
         autoAcceptFrom: [ZHANGSAN_ENTRY],
       });
       yield* ai.drain;
       assert.strictEqual(world.launches.length, 0);
 
       // On again, but 张三 is off the list: the request now waits for me.
-      yield* ai.personal.update({ enabled: true, projectId: PROJECT, autoAcceptFrom: [] });
+      yield* ai.personal.update({ enabled: true, projectIds: [PROJECT], autoAcceptFrom: [] });
       yield* ai.drain;
       assert.strictEqual(world.launches.length, 0);
       const request = (yield* stateOf(ai))?.requests[0];
@@ -972,7 +1001,7 @@ it.effect("follows only the runs its job started, and a stopped run ends the rou
       const ai = yield* buildAi;
       yield* ai.personal.update({
         enabled: true,
-        projectId: PROJECT,
+        projectIds: [PROJECT],
         autoAcceptFrom: [ZHANGSAN_ENTRY],
       });
       yield* ai.jobs.receive(GROUP, { type: "job.offered", job: jobFor() });
@@ -1019,7 +1048,7 @@ it.effect("keeps a decline made while the host is offline and reports it once it
       const job = jobFor();
       const firstRun = yield* Scope.make();
       const first = yield* buildAi.pipe(Scope.provide(firstRun));
-      yield* first.personal.update({ enabled: true, projectId: PROJECT, autoAcceptFrom: [] });
+      yield* first.personal.update({ enabled: true, projectIds: [PROJECT], autoAcceptFrom: [] });
       world.hostDown = true;
       yield* first.jobs.receive(GROUP, { type: "job.offered", job });
       yield* first.drain;
@@ -1057,7 +1086,7 @@ it.effect("resumes a launch the server stopped in the middle of, in the same thr
       const first = yield* buildAi.pipe(Scope.provide(firstRun));
       yield* first.personal.update({
         enabled: true,
-        projectId: PROJECT,
+        projectIds: [PROJECT],
         autoAcceptFrom: [ZHANGSAN_ENTRY],
       });
       const hung = yield* Deferred.make<void>();
@@ -1088,7 +1117,7 @@ it.effect("records one job when the same offer arrives twice at once", () =>
       const ai = yield* buildAi;
       yield* ai.personal.update({
         enabled: true,
-        projectId: PROJECT,
+        projectIds: [PROJECT],
         autoAcceptFrom: [ZHANGSAN_ENTRY],
       });
       const offered = { type: "job.offered" as const, job: jobFor() };
@@ -1128,6 +1157,121 @@ it.effect("offers a member's undecided jobs again when their machine reconnects"
       );
       yield* ai.jobs.resendPending(GROUP, LISI);
       assert.strictEqual(world.published.length, 2);
+    }),
+  ),
+);
+
+it.effect("works in the project the sender picked, else in my default", () =>
+  run(({ world, reports }) =>
+    Effect.gen(function* () {
+      const DOCS = ProjectId.make("project-docs");
+      const ai = yield* buildAi;
+      // Lisi opens two projects; the first is the default. Zhang San may ask without asking me.
+      yield* ai.personal.update({
+        enabled: true,
+        projectIds: [PROJECT, DOCS],
+        autoAcceptFrom: [
+          { groupId: GROUP, memberId: OWNER, name: "张三", groupName: "导出改造小组" },
+        ],
+      });
+      const picked = jobFor({ project: { id: DOCS, label: "文档站" } });
+      yield* ai.jobs.receive(GROUP, { type: "job.offered", job: picked });
+      yield* ai.drain;
+      assert.strictEqual(world.launches[0]?.projectId, DOCS);
+      assert.deepStrictEqual(reports().at(-1)?.project, { id: DOCS, label: "文档站" });
+      assert.deepStrictEqual((yield* stateOf(ai))?.requests[0]?.project, {
+        id: DOCS,
+        label: "文档站",
+      });
+
+      // A pick I no longer open falls back to my default.
+      const stale = jobFor({
+        id: lanGroupJobId("task-other" as never, 0),
+        taskId: "task-other" as never,
+        project: { id: ProjectId.make("project-gone"), label: "Gone" },
+      });
+      yield* ai.jobs.receive(GROUP, { type: "job.offered", job: stale });
+      yield* ai.drain;
+      assert.strictEqual(world.launches[1]?.projectId, PROJECT);
+    }),
+  ),
+);
+
+it.effect("starts in the project I pick when I accept, over the sender's", () =>
+  run(({ world }) =>
+    Effect.gen(function* () {
+      const DOCS = ProjectId.make("project-docs");
+      const ai = yield* buildAi;
+      yield* ai.personal.update({ enabled: true, projectIds: [PROJECT], autoAcceptFrom: [] });
+      const job = jobFor({ project: { id: PROJECT, label: "数据导出服务" } });
+      yield* ai.jobs.receive(GROUP, { type: "job.offered", job });
+      yield* ai.drain;
+      assert.deepStrictEqual((yield* stateOf(ai))?.requests[0]?.project, {
+        id: PROJECT,
+        label: "数据导出服务",
+      });
+      // A project not on this machine is refused, and nothing starts.
+      const elsewhere = yield* ai.personal
+        .decide({ jobId: job.id, decision: "accept", projectId: ProjectId.make("project-gone") })
+        .pipe(Effect.flip);
+      assert.strictEqual(elsewhere.code, "invalid");
+      assert.strictEqual(world.launches.length, 0);
+
+      yield* ai.personal.decide({ jobId: job.id, decision: "accept", projectId: DOCS });
+      yield* ai.drain;
+      assert.strictEqual(world.launches[0]?.projectId, DOCS);
+    }),
+  ),
+);
+
+it.effect("an accepted job waiting for a project starts once I pick one", () =>
+  run(({ world, reports }) =>
+    Effect.gen(function* () {
+      const DOCS = ProjectId.make("project-docs");
+      const ai = yield* buildAi;
+      yield* ai.personal.update({
+        enabled: true,
+        projectIds: [],
+        autoAcceptFrom: [
+          { groupId: GROUP, memberId: OWNER, name: "张三", groupName: "导出改造小组" },
+        ],
+      });
+      const job = jobFor();
+      yield* ai.jobs.receive(GROUP, { type: "job.offered", job });
+      yield* ai.drain;
+      assert.strictEqual(reports().at(-1)?.stage, "waiting-approval");
+      assert.strictEqual(world.launches.length, 0);
+
+      yield* ai.personal.decide({ jobId: job.id, decision: "accept", projectId: DOCS });
+      yield* ai.drain;
+      assert.strictEqual(world.launches[0]?.projectId, DOCS);
+    }),
+  ),
+);
+
+it.effect("the message's pick goes to the task for that AI, with its name", () =>
+  run(({ world }) =>
+    Effect.gen(function* () {
+      const LISI_APP = ProjectId.make("lisi-app");
+      world.members = world.members.map((entry) =>
+        entry.id === LISI
+          ? { ...entry, ai: { status: "idle", projects: [{ id: LISI_APP, label: "李四的应用" }] } }
+          : entry,
+      );
+      const ai = yield* buildAi;
+      yield* ai.chat.onHumanMessage(GROUP, {
+        ...message({ type: "member", memberId: OWNER }, "@李四的 AI 补导出测试", [
+          { type: "member-ai", memberId: LISI },
+        ]),
+        aiProjects: [{ ai: { type: "member-ai", memberId: LISI }, projectId: LISI_APP }],
+      });
+      yield* ai.drain;
+      const created = [...world.tasks.values()][0];
+      assert.deepStrictEqual(created?.project, { id: LISI_APP, label: "李四的应用" });
+      // The offer carries it to Lisi's machine.
+      const offered = world.published.find((entry) => entry.event.type === "job.offered");
+      assert(offered?.event.type === "job.offered");
+      assert.deepStrictEqual(offered.event.job.project, { id: LISI_APP, label: "李四的应用" });
     }),
   ),
 );

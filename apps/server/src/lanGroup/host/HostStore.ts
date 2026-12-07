@@ -2,6 +2,8 @@ import {
   LAN_GROUP_MESSAGE_MAX_LENGTH,
   LAN_GROUP_SNAPSHOT_MESSAGE_LIMIT,
   LanGroupActor,
+  LanGroupAiProject,
+  LanGroupAttachment,
   LanGroupAttachmentId,
   LanGroupError,
   LanGroupEvent,
@@ -16,10 +18,12 @@ import {
   type LanGroupMessage,
   LanGroupMessageCard,
   LanGroupMessageId,
+  LanGroupProjectRef,
   type LanGroupCommandResult,
   LanGroupCommandResult as LanGroupCommandResultSchema,
   ProjectId,
 } from "@t3tools/contracts";
+import * as Option from "effect/Option";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
@@ -81,6 +85,7 @@ interface GroupRow {
   readonly group_ai_project_id: string | null;
   readonly group_ai_project_label: string | null;
   readonly direct_commanders_json: string;
+  readonly group_ai_projects_json: string | null;
   readonly last_seq: number;
   readonly created_at: string;
 }
@@ -97,6 +102,7 @@ interface MemberRow {
   readonly read_seq: number;
   readonly joined_at: string;
   readonly removed_at: string | null;
+  readonly ai_projects_json: string | null;
 }
 
 interface MessageRow {
@@ -107,8 +113,15 @@ interface MessageRow {
   readonly mentions_json: string;
   readonly reply_to: string | null;
   readonly card_json: string | null;
+  readonly attachments_json: string | null;
+  readonly ai_projects_json: string | null;
   readonly created_at: string;
   readonly updated_at: string;
+}
+
+/** An uploaded file as a message checks it. */
+export interface StoredAttachment extends LanGroupAttachment {
+  readonly uploadedBy: LanGroupMemberId;
 }
 
 const MemberIds = Schema.fromJsonString(Schema.Array(LanGroupMemberId));
@@ -117,6 +130,18 @@ const MentionsJson = Schema.fromJsonString(Schema.Array(LanGroupMention));
 const CardJson = Schema.fromJsonString(LanGroupMessageCard);
 const EventJson = Schema.fromJsonString(LanGroupEvent);
 const ResultJson = Schema.fromJsonString(LanGroupCommandResultSchema);
+const ProjectsJson = Schema.fromJsonString(Schema.Array(LanGroupProjectRef));
+const AttachmentsJson = Schema.fromJsonString(Schema.Array(LanGroupAttachment));
+const AiProjectsJson = Schema.fromJsonString(Schema.Array(LanGroupAiProject));
+const decodeProjects = Schema.decodeUnknownOption(ProjectsJson);
+const encodeProjects = Schema.encodeEffect(ProjectsJson);
+const decodeAttachments = Schema.decodeUnknownEffect(AttachmentsJson);
+const encodeAttachments = Schema.encodeEffect(AttachmentsJson);
+const decodeAiProjects = Schema.decodeUnknownEffect(AiProjectsJson);
+const encodeAiProjects = Schema.encodeEffect(AiProjectsJson);
+/** A JSON list of projects, or none when it is missing or unreadable. */
+const projectsOf = (json: string | null): ReadonlyArray<LanGroupProjectRef> =>
+  json === null ? [] : Option.getOrElse(decodeProjects(json), () => []);
 const decodeMemberIds = Schema.decodeUnknownEffect(MemberIds);
 const encodeMemberIds = Schema.encodeEffect(MemberIds);
 const decodeActor = Schema.decodeUnknownEffect(ActorJson);
@@ -212,11 +237,13 @@ export class LanGroupHostStore extends Context.Service<
       groupId: LanGroupId,
       memberId: LanGroupMemberId,
     ) => Effect.Effect<void, LanGroupError>;
+    /** `projects` absent keeps the ones the member's machine sent before. */
     readonly setAiPresence: (
       groupId: LanGroupId,
       memberId: LanGroupMemberId,
       offered: boolean,
       status: LanGroupAiStatus,
+      projects?: ReadonlyArray<LanGroupProjectRef>,
     ) => Effect.Effect<void, LanGroupError>;
     readonly markRead: (
       groupId: LanGroupId,
@@ -227,10 +254,8 @@ export class LanGroupHostStore extends Context.Service<
       groupId: LanGroupId,
       patch: {
         readonly name?: string;
-        readonly groupAiProject?: {
-          readonly id: ProjectId | null;
-          readonly label: string | null;
-        };
+        /** The host projects opened to the group AI, the default first. */
+        readonly groupAiProjects?: ReadonlyArray<LanGroupProjectRef>;
         readonly directCommanders?: ReadonlyArray<LanGroupMemberId>;
       },
     ) => Effect.Effect<void, LanGroupError>;
@@ -263,6 +288,16 @@ export class LanGroupHostStore extends Context.Service<
       memberId: LanGroupMemberId,
       input: { readonly name: string; readonly mimeType: string; readonly data: Uint8Array },
     ) => Effect.Effect<LanGroupAttachmentId, LanGroupError>;
+    /** The files of the group with these ids; ones not found are left out. */
+    readonly attachmentsOf: (
+      groupId: LanGroupId,
+      attachmentIds: ReadonlyArray<LanGroupAttachmentId>,
+    ) => Effect.Effect<ReadonlyArray<StoredAttachment>, LanGroupError>;
+    /** Bytes the member uploaded to the group so far. */
+    readonly uploadedBytes: (
+      groupId: LanGroupId,
+      memberId: LanGroupMemberId,
+    ) => Effect.Effect<number, LanGroupError>;
     readonly getAttachment: (
       groupId: LanGroupId,
       attachmentId: string,
@@ -308,7 +343,10 @@ const make = Effect.gen(function* () {
       joinedAt: row.joined_at,
       ai:
         row.client === "desktop" && row.ai_offered === 1
-          ? { status: online ? aiStatus(row.ai_status) : "offline" }
+          ? {
+              status: online ? aiStatus(row.ai_status) : "offline",
+              projects: projectsOf(row.ai_projects_json),
+            }
           : null,
     };
   };
@@ -323,6 +361,19 @@ const make = Effect.gen(function* () {
     removed: row.removed_at !== null,
   });
 
+  // Groups saved before the list held one project in the single columns.
+  const groupAiProjectsOf = (row: GroupRow): ReadonlyArray<LanGroupProjectRef> =>
+    row.group_ai_projects_json !== null
+      ? projectsOf(row.group_ai_projects_json)
+      : row.group_ai_project_id === null
+        ? []
+        : [
+            {
+              id: ProjectId.make(row.group_ai_project_id),
+              label: row.group_ai_project_label ?? "",
+            },
+          ];
+
   const toInfo = Effect.fnUntraced(function* (row: GroupRow) {
     return {
       id: LanGroupId.make(row.group_id),
@@ -331,6 +382,7 @@ const make = Effect.gen(function* () {
       createdAt: row.created_at,
       groupAi: {
         projectLabel: row.group_ai_project_label,
+        projects: groupAiProjectsOf(row),
         directCommanders: yield* decodeMemberIds(row.direct_commanders_json),
       },
     } satisfies LanGroupInfo;
@@ -345,6 +397,10 @@ const make = Effect.gen(function* () {
       mentions: yield* decodeMentions(row.mentions_json),
       replyTo: row.reply_to === null ? null : LanGroupMessageId.make(row.reply_to),
       card: row.card_json === null ? null : yield* decodeCard(row.card_json),
+      attachments:
+        row.attachments_json === null ? [] : yield* decodeAttachments(row.attachments_json),
+      aiProjects:
+        row.ai_projects_json === null ? [] : yield* decodeAiProjects(row.ai_projects_json),
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     } satisfies LanGroupMessage;
@@ -506,6 +562,8 @@ const make = Effect.gen(function* () {
             mentions: input.mentions ?? [],
             replyTo: input.replyTo ?? null,
             card: input.card ?? null,
+            attachments: input.attachments ?? [],
+            aiProjects: input.aiProjects ?? [],
             createdAt: now,
             updatedAt: now,
           };
@@ -521,6 +579,14 @@ const make = Effect.gen(function* () {
               reply_to: message.replyTo,
               card_json: message.card === null ? null : yield* encodeCard(message.card),
               card_key: message.card === null ? null : cardKey(message.card),
+              attachments_json:
+                message.attachments.length === 0
+                  ? null
+                  : yield* encodeAttachments(message.attachments),
+              ai_projects_json:
+                message.aiProjects.length === 0
+                  ? null
+                  : yield* encodeAiProjects(message.aiProjects),
               created_at: now,
               updated_at: now,
             })}
@@ -540,8 +606,10 @@ const make = Effect.gen(function* () {
       return yield* toInfo(yield* requireGroup(groupId)).pipe(storeFailure("read the group"));
     }),
     getGroupAiProjectId: Effect.fn("LanGroupBus.getGroupAiProjectId")(function* (groupId) {
-      const row = yield* requireGroup(groupId);
-      return row.group_ai_project_id === null ? null : ProjectId.make(row.group_ai_project_id);
+      return groupAiProjectsOf(yield* requireGroup(groupId))[0]?.id ?? null;
+    }),
+    getGroupAiProjects: Effect.fn("LanGroupBus.getGroupAiProjects")(function* (groupId) {
+      return groupAiProjectsOf(yield* requireGroup(groupId));
     }),
     listMembers: Effect.fn("LanGroupBus.listMembers")(function* (groupId) {
       yield* requireGroup(groupId);
@@ -807,11 +875,21 @@ const make = Effect.gen(function* () {
       },
     ),
     setAiPresence: Effect.fn("LanGroupHostStore.setAiPresence")(
-      function* (groupId, memberId, offered, status) {
+      function* (groupId, memberId, offered, status, projects) {
+        const projectsJson =
+          projects === undefined
+            ? undefined
+            : yield* encodeProjects(projects).pipe(storeFailure("save the AI status"));
         yield* sql`
           UPDATE lan_group_members SET ai_offered = ${offered ? 1 : 0}, ai_status = ${status}
           WHERE group_id = ${groupId} AND member_id = ${memberId}
         `.pipe(storeFailure("save the AI status"));
+        if (projectsJson !== undefined) {
+          yield* sql`
+            UPDATE lan_group_members SET ai_projects_json = ${projectsJson}
+            WHERE group_id = ${groupId} AND member_id = ${memberId}
+          `.pipe(storeFailure("save the AI status"));
+        }
         yield* publishMember(groupId, memberId);
       },
     ),
@@ -832,11 +910,19 @@ const make = Effect.gen(function* () {
         patch.directCommanders === undefined
           ? row.direct_commanders_json
           : yield* encodeMemberIds(patch.directCommanders).pipe(storeFailure("save the group"));
+      const projects = patch.groupAiProjects;
+      // The single columns keep the default, for anything that reads only them.
+      const first = projects === undefined ? undefined : (projects[0] ?? null);
+      const projectsJson =
+        projects === undefined
+          ? row.group_ai_projects_json
+          : yield* encodeProjects(projects).pipe(storeFailure("save the group"));
       yield* sql`
         UPDATE lan_group_groups SET
           name = ${patch.name ?? row.name},
-          group_ai_project_id = ${patch.groupAiProject === undefined ? row.group_ai_project_id : patch.groupAiProject.id},
-          group_ai_project_label = ${patch.groupAiProject === undefined ? row.group_ai_project_label : patch.groupAiProject.label},
+          group_ai_project_id = ${first === undefined ? row.group_ai_project_id : (first?.id ?? null)},
+          group_ai_project_label = ${first === undefined ? row.group_ai_project_label : (first?.label ?? null)},
+          group_ai_projects_json = ${projectsJson},
           direct_commanders_json = ${directCommanders}
         WHERE group_id = ${groupId}
       `.pipe(storeFailure("save the group"));
@@ -893,6 +979,41 @@ const make = Effect.gen(function* () {
         return attachmentId;
       },
     ),
+    attachmentsOf: Effect.fn("LanGroupHostStore.attachmentsOf")(function* (groupId, attachmentIds) {
+      if (attachmentIds.length === 0) return [];
+      const rows = yield* sql<{
+        attachment_id: string;
+        name: string;
+        mime_type: string;
+        bytes: number;
+        uploaded_by: string;
+      }>`
+        SELECT attachment_id, name, mime_type, bytes, uploaded_by FROM lan_group_attachments
+        WHERE group_id = ${groupId} AND attachment_id IN ${sql.in(attachmentIds)}
+      `.pipe(storeFailure("read the attachments"));
+      const byId = new Map(rows.map((row) => [row.attachment_id, row]));
+      return attachmentIds.flatMap((attachmentId) => {
+        const row = byId.get(attachmentId);
+        return row === undefined
+          ? []
+          : [
+              {
+                id: LanGroupAttachmentId.make(row.attachment_id),
+                name: row.name,
+                mimeType: row.mime_type,
+                bytes: row.bytes,
+                uploadedBy: LanGroupMemberId.make(row.uploaded_by),
+              },
+            ];
+      });
+    }),
+    uploadedBytes: Effect.fn("LanGroupHostStore.uploadedBytes")(function* (groupId, memberId) {
+      const rows = yield* sql<{ total: number | null }>`
+        SELECT SUM(bytes) AS total FROM lan_group_attachments
+        WHERE group_id = ${groupId} AND uploaded_by = ${memberId}
+      `.pipe(storeFailure("read the attachments"));
+      return rows[0]?.total ?? 0;
+    }),
     getAttachment: Effect.fn("LanGroupHostStore.getAttachment")(function* (groupId, attachmentId) {
       const rows = yield* sql<{ name: string; mime_type: string; data: Uint8Array }>`
         SELECT name, mime_type, data FROM lan_group_attachments

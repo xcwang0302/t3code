@@ -15,6 +15,9 @@ import {
   type LanGroupTask,
   LanGroupTaskId,
   LAN_GROUP_HOST_PREFIX,
+  LAN_GROUP_MEMBER_UPLOAD_MAX_BYTES,
+  LanGroupAttachmentId,
+  ProjectId,
   formatLanGroupInviteUrl,
   lanGroupJobId,
   lanGroupSessionCookieName,
@@ -89,6 +92,7 @@ const layerAi = Layer.mergeAll(
       update: () => Effect.die("unused"),
       decide: () => Effect.die("unused"),
       offered: () => Effect.succeed(false),
+      announce: () => Effect.void,
     }),
   ),
 );
@@ -96,6 +100,12 @@ const layerBoard = Layer.mock(LanGroupBoard)({
   snapshot: () => Effect.succeed({ tasks: [], drafts: [] }),
   readyAiTasks: () => Effect.succeed([]),
 });
+
+/** Projects on every test machine, by id. */
+const HOST_PROJECTS = new Map([
+  ["project-export", "Export service"],
+  ["project-docs", "Docs site"],
+]);
 
 interface NodeFakes {
   readonly ai?: Layer.Layer<AiPorts>;
@@ -113,7 +123,16 @@ const layerNode = (prefix: string, fakes: NodeFakes = {}) =>
     Layer.provideMerge(layerBus),
     Layer.provideMerge(LanGroupUplink.layer),
     Layer.provide(Layer.succeed(LanGroupPortOptions, { port: 0, advertiseHost: "127.0.0.1" })),
-    Layer.provide(Layer.mock(ProjectStore.ProjectStoreV2)({ get: () => Effect.succeedNone })),
+    Layer.provide(
+      Layer.mock(ProjectStore.ProjectStoreV2)({
+        get: (projectId) => {
+          const title = HOST_PROJECTS.get(projectId);
+          return Effect.succeed(
+            title === undefined ? Option.none() : Option.some({ title } as never),
+          );
+        },
+      }),
+    ),
     Layer.provideMerge(NodeSqliteClient.layer({ filename: ":memory:" })),
     Layer.provideMerge(ServerSecretStore.layer),
     Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix })),
@@ -162,6 +181,7 @@ const aiTaskInProgress = (
   round: 0,
   returnReason: null,
   progress: null,
+  project: null,
   sourceMessageId: null,
   createdAt: "2026-12-04T00:00:00.000Z",
   updatedAt: "2026-12-04T00:00:00.000Z",
@@ -269,6 +289,7 @@ const layerRecordingAi = (received: Queue.Queue<LanGroupJobEvent>) =>
         update: () => Effect.die("unused"),
         decide: () => Effect.die("unused"),
         offered: () => Effect.succeed(true),
+        announce: () => Effect.void,
       }),
     ),
   );
@@ -879,7 +900,7 @@ it.live(
                 .listMembers(groupId)
                 .pipe(Effect.map((members) => members.find((m) => m.id === id)?.ai));
             // The member's machine said on joining that it offers its AI.
-            expect(yield* aiOf(memberId)).toEqual({ status: "idle" });
+            expect(yield* aiOf(memberId)).toEqual({ status: "idle", projects: [] });
 
             const offeredAt = DateTime.formatIso(yield* DateTime.now);
             const job = (ai: LanGroupAiRef, taskId: string): LanGroupJob => ({
@@ -898,6 +919,7 @@ it.live(
               },
               returnReason: null,
               baseBranch: null,
+              project: null,
               offeredAt,
             });
             yield* host.bus.publish(
@@ -921,15 +943,16 @@ it.live(
               offered: true,
               status: "working",
             });
-            expect(yield* aiOf(memberId)).toEqual({ status: "working" });
-            // Uploads are for an AI with work in progress, so no member can fill the host's disk.
+            expect(yield* aiOf(memberId)).toEqual({ status: "working", projects: [] });
+            // Anyone may send images to the chat; other files come only from an AI at work.
             const upload = {
               type: "attachment.upload" as const,
               name: "screen.png",
               mimeType: "image/png",
               base64: NodeCrypto.randomBytes(64).toString("base64"),
             };
-            const idle = yield* member.uplink.send(groupId, upload).pipe(Effect.flip);
+            const log = { ...upload, name: "build.log", mimeType: "text/plain" };
+            const idle = yield* member.uplink.send(groupId, log).pipe(Effect.flip);
             expect(idle.code).toBe("forbidden");
             yield* Ref.set(hostTasks, [aiTaskInProgress(groupId, memberId, owner)]);
             const uploaded = yield* member.uplink.send(groupId, upload);
@@ -1136,4 +1159,139 @@ it.effect("re-signing for a new address keeps the pinned fingerprint", () =>
     expect(parsed.checkIP("192.168.1.20")).toBe("192.168.1.20");
     expect(parsed.checkHost("office-pc")).toBe("office-pc");
   }),
+);
+
+it.live("members send images to the chat and pick a project for each AI they ask", () =>
+  withNodes(({ host, member, groupId, invite }) =>
+    Effect.gen(function* () {
+      yield* joinMember(member, invite);
+      const memberId = LanGroupMemberId.make((yield* memberCredential(member, groupId)).member_id);
+      const owner = yield* host.bus.ownerMemberId(groupId);
+      const png = NodeCrypto.randomBytes(48);
+      const image = {
+        type: "attachment.upload" as const,
+        name: "截图.png",
+        mimeType: "image/png",
+        base64: png.toString("base64"),
+      };
+      // No AI at work on the member's machine, and still an image goes up.
+      const { attachmentId } = yield* send(member, groupId, image);
+      assert(attachmentId !== undefined);
+
+      // An image alone is a message; nothing at all is not.
+      const imageOnly = yield* send(member, groupId, {
+        type: "message.send",
+        text: "",
+        mentions: [],
+        replyTo: null,
+        attachments: [attachmentId],
+      });
+      const empty = yield* send(member, groupId, {
+        type: "message.send",
+        text: "  ",
+        mentions: [],
+        replyTo: null,
+      }).pipe(Effect.flip);
+      expect(empty.code).toBe("invalid");
+      // Someone else's upload cannot be put on your own message.
+      const borrowed = yield* send(host, groupId, {
+        type: "message.send",
+        text: "look",
+        mentions: [],
+        replyTo: null,
+        attachments: [attachmentId],
+      }).pipe(Effect.flip);
+      expect(borrowed.code).toBe("invalid");
+      const view = yield* host.store.view(groupId, owner);
+      const shown = view.messages.find((message) => message.id === imageOnly.messageId);
+      expect(shown?.attachments).toEqual([
+        { id: attachmentId, name: "截图.png", mimeType: "image/png", bytes: png.byteLength },
+      ]);
+
+      // Each client reads the image through its own server: the host from its store, the
+      // member over its pinned link.
+      for (const node of [host, member]) {
+        const read = yield* node.client.attachment({ groupId, attachmentId });
+        expect(read).toEqual({
+          name: "截图.png",
+          mimeType: "image/png",
+          base64: png.toString("base64"),
+        });
+      }
+      const missing = yield* host.client
+        .attachment({ groupId, attachmentId: LanGroupAttachmentId.make("nope") })
+        .pipe(Effect.flip);
+      expect(missing.code).toBe("not-found");
+
+      // A member keeps at most so much uploaded in one group.
+      yield* host.sql`
+        INSERT INTO lan_group_attachments ${host.sql.insert({
+          group_id: groupId,
+          attachment_id: "big",
+          name: "big.png",
+          mime_type: "image/png",
+          bytes: LAN_GROUP_MEMBER_UPLOAD_MAX_BYTES,
+          data: new Uint8Array(1),
+          uploaded_by: memberId,
+          created_at: "2026-12-07T00:00:00.000Z",
+        })}
+      `;
+      const full = yield* send(member, groupId, image).pipe(Effect.flip);
+      expect(full.code).toBe("invalid");
+
+      // The owner opens projects to the group AI; the first is its default.
+      yield* send(host, groupId, {
+        type: "group.update",
+        groupAiProjectIds: [ProjectId.make("project-docs"), ProjectId.make("project-export")],
+      });
+      const group = yield* host.bus.getGroup(groupId);
+      expect(group.groupAi.projects).toEqual([
+        { id: "project-docs", label: "Docs site" },
+        { id: "project-export", label: "Export service" },
+      ]);
+      expect(group.groupAi.projectLabel).toBe("Docs site");
+      expect(yield* host.bus.getGroupAiProjectId(groupId)).toBe("project-docs");
+      const elsewhere = yield* send(host, groupId, {
+        type: "group.update",
+        groupAiProjectIds: [ProjectId.make("project-unknown")],
+      }).pipe(Effect.flip);
+      expect(elsewhere.code).toBe("invalid");
+
+      // The member's machine says which of its projects its AI takes work in.
+      yield* member.uplink.send(groupId, {
+        type: "ai.presence",
+        offered: true,
+        status: "idle",
+        projects: [{ id: ProjectId.make("lisi-app"), label: "Li's app" }],
+      });
+      const asked = yield* send(host, groupId, {
+        type: "message.send",
+        text: "@Li Si's AI and @group AI, fix the export",
+        mentions: [{ type: "member-ai", memberId }, { type: "group-ai" }],
+        replyTo: null,
+        aiProjects: [
+          { ai: { type: "member-ai", memberId }, projectId: ProjectId.make("lisi-app") },
+          { ai: { type: "group-ai" }, projectId: ProjectId.make("project-export") },
+          // Not asked in this message: left out.
+          { ai: { type: "member-ai", memberId: owner }, projectId: ProjectId.make("lisi-app") },
+        ],
+      });
+      const after = yield* host.store.view(groupId, owner);
+      expect(after.messages.find((message) => message.id === asked.messageId)?.aiProjects).toEqual([
+        { ai: { type: "member-ai", memberId }, projectId: "lisi-app" },
+        { ai: { type: "group-ai" }, projectId: "project-export" },
+      ]);
+      // A project the AI's owner did not open is refused.
+      const notOpened = yield* send(host, groupId, {
+        type: "message.send",
+        text: "@Li Si's AI, fix the docs",
+        mentions: [{ type: "member-ai", memberId }],
+        replyTo: null,
+        aiProjects: [
+          { ai: { type: "member-ai", memberId }, projectId: ProjectId.make("project-docs") },
+        ],
+      }).pipe(Effect.flip);
+      expect(notOpened.code).toBe("invalid");
+    }),
+  ),
 );

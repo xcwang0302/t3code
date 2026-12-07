@@ -1,3 +1,4 @@
+import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
 import {
@@ -47,6 +48,17 @@ export const LAN_GROUP_RETURN_REASON_MAX_LENGTH = 4_000;
 /** Messages a snapshot carries; older ones are not shown in the first version. */
 export const LAN_GROUP_SNAPSHOT_MESSAGE_LIMIT = 300;
 export const LAN_GROUP_ATTACHMENT_MAX_BYTES = 4 * 1024 * 1024;
+/** Images one chat message carries. */
+export const LAN_GROUP_MESSAGE_MAX_IMAGES = 9;
+/** Image types a member may upload to show in the chat; browsers show them inline. */
+export const LAN_GROUP_IMAGE_MIME_TYPES: ReadonlyArray<string> = [
+  "image/png",
+  "image/jpeg",
+  "image/gif",
+  "image/webp",
+];
+/** What one member may keep uploaded in one group, so nobody fills the host's disk. */
+export const LAN_GROUP_MEMBER_UPLOAD_MAX_BYTES = 200 * 1024 * 1024;
 export const LAN_GROUP_DEFAULT_PORT = 3774;
 /** Every host route sits under this prefix on the group port. */
 export const LAN_GROUP_HOST_PREFIX = "/lan-group/v1";
@@ -71,6 +83,16 @@ export type LanGroupMemberClient = typeof LanGroupMemberClient.Type;
 export const LanGroupAiStatus = Schema.Literals(["idle", "working", "offline"]);
 export type LanGroupAiStatus = typeof LanGroupAiStatus.Type;
 
+/**
+ * A project an AI's owner opened to the group: a project on the machine running that AI. Members
+ * pick from these when they ask that AI for work.
+ */
+export const LanGroupProjectRef = Schema.Struct({
+  id: ProjectId,
+  label: Schema.String,
+});
+export type LanGroupProjectRef = typeof LanGroupProjectRef.Type;
+
 export const LanGroupMember = Schema.Struct({
   id: LanGroupMemberId,
   name: LanGroupMemberName,
@@ -79,7 +101,15 @@ export const LanGroupMember = Schema.Struct({
   online: Schema.Boolean,
   joinedAt: IsoDateTime,
   /** The member's own AI, when their T3 Code offers it to groups. Never for browser members. */
-  ai: Schema.NullOr(Schema.Struct({ status: LanGroupAiStatus })),
+  ai: Schema.NullOr(
+    Schema.Struct({
+      status: LanGroupAiStatus,
+      /** The projects its owner opened to groups, the default first. */
+      projects: Schema.Array(LanGroupProjectRef).pipe(
+        Schema.withDecodingDefaultKey(Effect.succeed([])),
+      ),
+    }),
+  ),
 });
 export type LanGroupMember = typeof LanGroupMember.Type;
 
@@ -100,6 +130,13 @@ export const LanGroupAiRef = Schema.Union([
 ]);
 export type LanGroupAiRef = typeof LanGroupAiRef.Type;
 
+/** The project a message asks one AI to work in. */
+export const LanGroupAiProject = Schema.Struct({
+  ai: LanGroupAiRef,
+  projectId: ProjectId,
+});
+export type LanGroupAiProject = typeof LanGroupAiProject.Type;
+
 /** Who wrote a message. Only `member` authors can wake an AI. */
 export const LanGroupActor = Schema.Union([
   Schema.Struct({ type: Schema.Literal("member"), memberId: LanGroupMemberId }),
@@ -115,8 +152,12 @@ export const LanGroupInfo = Schema.Struct({
   ownerMemberId: LanGroupMemberId,
   createdAt: IsoDateTime,
   groupAi: Schema.Struct({
-    /** The host project's name, for members; the project id stays on the host. */
+    /** The default project's name, for members on older versions. */
     projectLabel: Schema.NullOr(Schema.String),
+    /** The host projects the owner opened to the group AI, the default first. */
+    projects: Schema.Array(LanGroupProjectRef).pipe(
+      Schema.withDecodingDefaultKey(Effect.succeed([])),
+    ),
     /** Members whose requests the group AI takes without asking the owner. The owner always is. */
     directCommanders: Schema.Array(LanGroupMemberId),
   }),
@@ -136,6 +177,14 @@ export const LanGroupMessageCard = Schema.Union([
 ]);
 export type LanGroupMessageCard = typeof LanGroupMessageCard.Type;
 
+export const LanGroupAttachment = Schema.Struct({
+  id: LanGroupAttachmentId,
+  name: TrimmedNonEmptyString,
+  mimeType: TrimmedNonEmptyString,
+  bytes: NonNegativeInt,
+});
+export type LanGroupAttachment = typeof LanGroupAttachment.Type;
+
 export const LanGroupMessage = Schema.Struct({
   id: LanGroupMessageId,
   /** The host's event sequence when the message was first written; orders the chat. */
@@ -145,6 +194,14 @@ export const LanGroupMessage = Schema.Struct({
   mentions: Schema.Array(LanGroupMention),
   replyTo: Schema.NullOr(LanGroupMessageId),
   card: Schema.NullOr(LanGroupMessageCard),
+  /** Images shown with the message. They are not handed to an AI. */
+  attachments: Schema.Array(LanGroupAttachment).pipe(
+    Schema.withDecodingDefaultKey(Effect.succeed([])),
+  ),
+  /** The project the sender picked for each AI the message asks for work. */
+  aiProjects: Schema.Array(LanGroupAiProject).pipe(
+    Schema.withDecodingDefaultKey(Effect.succeed([])),
+  ),
   createdAt: IsoDateTime,
   updatedAt: IsoDateTime,
 });
@@ -167,14 +224,6 @@ export type LanGroupJobStage = typeof LanGroupJobStage.Type;
 
 export const LanGroupChecksState = Schema.Literals(["none", "pending", "passing", "failing"]);
 export type LanGroupChecksState = typeof LanGroupChecksState.Type;
-
-export const LanGroupAttachment = Schema.Struct({
-  id: LanGroupAttachmentId,
-  name: TrimmedNonEmptyString,
-  mimeType: TrimmedNonEmptyString,
-  bytes: NonNegativeInt,
-});
-export type LanGroupAttachment = typeof LanGroupAttachment.Type;
 
 /** What the AI doing an AI task last reported, for its round. */
 export const LanGroupTaskProgress = Schema.Struct({
@@ -212,6 +261,13 @@ export const LanGroupTask = Schema.Struct({
   round: NonNegativeInt,
   returnReason: Schema.NullOr(Schema.String),
   progress: Schema.NullOr(LanGroupTaskProgress),
+  /**
+   * AI tasks: the project on the AI's machine it works in, as the sender picked it or as the AI's
+   * owner changed it. Null uses the AI's default project.
+   */
+  project: Schema.NullOr(LanGroupProjectRef).pipe(
+    Schema.withDecodingDefaultKey(Effect.succeed(null)),
+  ),
   sourceMessageId: Schema.NullOr(LanGroupMessageId),
   createdAt: IsoDateTime,
   updatedAt: IsoDateTime,
@@ -229,6 +285,10 @@ export const LanGroupDraftTask = Schema.Struct({
   assignee: LanGroupAssignee,
   waitsOn: Schema.Array(TrimmedNonEmptyString),
   reviews: Schema.Array(TrimmedNonEmptyString),
+  /** AI tasks: the project the message that asked for the plan picked for that AI. */
+  project: Schema.NullOr(LanGroupProjectRef).pipe(
+    Schema.withDecodingDefaultKey(Effect.succeed(null)),
+  ),
 });
 export type LanGroupDraftTask = typeof LanGroupDraftTask.Type;
 
@@ -264,6 +324,10 @@ export const LanGroupJob = Schema.Struct({
   returnReason: Schema.NullOr(Schema.String),
   /** A pushed branch of a task this one waited on, to start from; null starts from the default. */
   baseBranch: Schema.NullOr(Schema.String),
+  /** The project picked for it; null, or one the AI's owner no longer opens, uses the default. */
+  project: Schema.NullOr(LanGroupProjectRef).pipe(
+    Schema.withDecodingDefaultKey(Effect.succeed(null)),
+  ),
   offeredAt: IsoDateTime,
 });
 export type LanGroupJob = typeof LanGroupJob.Type;
@@ -322,6 +386,8 @@ export const LanGroupJobReport = Schema.Struct({
   branch: Schema.optional(Schema.NullOr(Schema.String)),
   summary: Schema.optional(Schema.NullOr(Schema.String)),
   screenshots: Schema.optional(Schema.Array(LanGroupAttachmentId)),
+  /** The project the job works in, once it started. */
+  project: Schema.optional(LanGroupProjectRef),
   /**
    * Counts up with each new report of the job; a retry repeats it. The host applies a report only
    * when it is newer than the last one it applied.
@@ -333,9 +399,15 @@ export type LanGroupJobReport = typeof LanGroupJobReport.Type;
 export const LanGroupCommand = Schema.Union([
   Schema.Struct({
     type: Schema.Literal("message.send"),
-    text: TrimmedNonEmptyString.check(Schema.isMaxLength(LAN_GROUP_MESSAGE_MAX_LENGTH)),
+    /** May be empty when the message carries images. */
+    text: TrimmedString.check(Schema.isMaxLength(LAN_GROUP_MESSAGE_MAX_LENGTH)),
     mentions: Schema.Array(LanGroupMention),
     replyTo: Schema.NullOr(LanGroupMessageId),
+    /** Images the sender uploaded with `attachment.upload`. */
+    attachments: Schema.optional(
+      Schema.Array(LanGroupAttachmentId).check(Schema.isMaxLength(LAN_GROUP_MESSAGE_MAX_IMAGES)),
+    ),
+    aiProjects: Schema.optional(Schema.Array(LanGroupAiProject)),
   }),
   Schema.Struct({ type: Schema.Literal("read.mark"), seq: NonNegativeInt }),
   // Owner
@@ -346,6 +418,8 @@ export const LanGroupCommand = Schema.Union([
     name: Schema.optional(LanGroupName),
     /** A project on the host. Only the owner's own client can name one. */
     groupAiProjectId: Schema.optional(Schema.NullOr(ProjectId)),
+    /** The host projects opened to the group AI, the default first. Wins over `groupAiProjectId`. */
+    groupAiProjectIds: Schema.optional(Schema.Array(ProjectId)),
     directCommanders: Schema.optional(Schema.Array(LanGroupMemberId)),
   }),
   Schema.Struct({ type: Schema.Literal("invite.renew") }),
@@ -363,6 +437,8 @@ export const LanGroupCommand = Schema.Union([
     type: Schema.Literal("ai.presence"),
     offered: Schema.Boolean,
     status: LanGroupAiStatus,
+    /** The projects its owner opens to groups; absent keeps the last ones. */
+    projects: Schema.optional(Schema.Array(LanGroupProjectRef)),
   }),
   Schema.Struct({
     type: Schema.Literal("job.decide"),
@@ -496,6 +572,19 @@ export const LanGroupClientCommandInput = Schema.Struct({
 });
 export type LanGroupClientCommandInput = typeof LanGroupClientCommandInput.Type;
 
+export const LanGroupAttachmentInput = Schema.Struct({
+  groupId: LanGroupId,
+  attachmentId: LanGroupAttachmentId,
+});
+export type LanGroupAttachmentInput = typeof LanGroupAttachmentInput.Type;
+/** An image of a group, for a desktop member's own client, which cannot reach the group port. */
+export const LanGroupAttachmentResult = Schema.Struct({
+  name: Schema.String,
+  mimeType: Schema.String,
+  base64: Schema.String,
+});
+export type LanGroupAttachmentResult = typeof LanGroupAttachmentResult.Type;
+
 export const LanGroupAutoAcceptEntry = Schema.Struct({
   groupId: LanGroupId,
   memberId: LanGroupMemberId,
@@ -508,8 +597,11 @@ export type LanGroupAutoAcceptEntry = typeof LanGroupAutoAcceptEntry.Type;
 export const LanGroupPersonalAiSettings = Schema.Struct({
   /** Offer my AI to the groups I joined. */
   enabled: Schema.Boolean,
-  /** The project my AI works in; jobs wait until one is set. */
-  projectId: Schema.NullOr(ProjectId),
+  /**
+   * The projects members may pick for my AI, the default first. A job that names none of them
+   * works in the default; with none, jobs wait until one is set.
+   */
+  projectIds: Schema.Array(ProjectId),
   /** Requests from these members start without asking me. */
   autoAcceptFrom: Schema.Array(LanGroupAutoAcceptEntry),
 });
@@ -529,6 +621,8 @@ export type LanGroupAiRequestStatus = typeof LanGroupAiRequestStatus.Type;
 /** A job this machine received, for the group AI (on the host) or my AI. */
 export const LanGroupAiRequest = Schema.Struct({
   job: LanGroupJob,
+  /** The project it works in, or will when accepted: my change, the sender's pick, or my default. */
+  project: Schema.NullOr(LanGroupProjectRef),
   status: LanGroupAiRequestStatus,
   threadId: Schema.NullOr(ThreadId),
   decidedAt: Schema.NullOr(IsoDateTime),
@@ -547,6 +641,8 @@ export type LanGroupPersonalAiState = typeof LanGroupPersonalAiState.Type;
 export const LanGroupPersonalAiDecideInput = Schema.Struct({
   jobId: LanGroupJobId,
   decision: LanGroupJobDecision,
+  /** accept: a project on this machine to work in instead of the one asked for. */
+  projectId: Schema.optional(ProjectId),
 });
 export type LanGroupPersonalAiDecideInput = typeof LanGroupPersonalAiDecideInput.Type;
 

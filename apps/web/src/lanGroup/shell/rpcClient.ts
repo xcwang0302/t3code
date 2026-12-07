@@ -70,6 +70,10 @@ const commands = {
     label: "lan-group:personal-ai:decide",
     tag: WS_METHODS.lanGroupPersonalAiDecide,
   }),
+  readAttachment: createEnvironmentRpcCommand(connectionAtomRuntime, {
+    label: "lan-group:attachment",
+    tag: WS_METHODS.lanGroupAttachment,
+  }),
 };
 
 /** Runs one command on this app's primary environment; rejects with the server's error. */
@@ -171,5 +175,7 @@ export function createRpcLanGroupClient(): LanGroupClient {
     decidePersonalAi: async (input) => {
       await run(commands.decidePersonalAi, input);
     },
+    readAttachment: (groupId, attachmentId) =>
+      run(commands.readAttachment, { groupId, attachmentId }),
   };
 }

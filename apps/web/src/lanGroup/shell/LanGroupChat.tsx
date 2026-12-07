@@ -6,7 +6,7 @@ import type {
   LanGroupSnapshot,
   LanGroupTaskId,
 } from "@t3tools/contracts";
-import { BotIcon, ReplyIcon, UserRoundIcon } from "lucide-react";
+import { BotIcon, FolderIcon, ReplyIcon, UserRoundIcon } from "lucide-react";
 import { T, useGT, useMessages } from "gt-react";
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 
@@ -21,9 +21,11 @@ import { sendLanGroupCommand } from "../client/hooks";
 import { mentionsMember, type LanGroupViewState } from "../client/reduce";
 import { readSeqToMark } from "./chatRead";
 import { LanGroupComposer } from "./LanGroupComposer";
+import { LanGroupImageGrid } from "./LanGroupImages";
 import { holdViewedChat } from "./mentionAlerts";
 import { mentionCandidates, mentionKey, messageSegments, type MentionCandidate } from "./mentions";
-import { actorName } from "./names";
+import { actorName, groupAiName, memberAiName, memberName } from "./names";
+import { pickedProjectLabel } from "./projects.logic";
 
 const NEAR_BOTTOM_PX = 80;
 const QUOTE_LENGTH = 80;
@@ -40,6 +42,40 @@ function subscribeAttention(listener: () => void): () => void {
 }
 
 const readAttention = () => document.visibilityState === "visible" && document.hasFocus();
+
+/** "Project for Li's AI: Web" lines under a message that asked AIs for work. */
+function PickedProjects({
+  message,
+  snapshot,
+}: {
+  readonly message: LanGroupMessage;
+  readonly snapshot: LanGroupSnapshot;
+}) {
+  const gt = useGT();
+  const m = useMessages();
+  const lines = message.aiProjects.flatMap((pick) => {
+    const label = pickedProjectLabel(pick, snapshot.group, snapshot.members);
+    if (label === null) return [];
+    const name =
+      pick.ai.type === "group-ai"
+        ? groupAiName(m)
+        : memberAiName(memberName(snapshot.members, pick.ai.memberId, m), m);
+    return [{ key: pick.ai.type === "group-ai" ? "group-ai" : pick.ai.memberId, name, label }];
+  });
+  if (lines.length === 0) return null;
+  return (
+    <ul className="flex flex-col gap-0.5 text-xs text-muted-foreground">
+      {lines.map((line) => (
+        <li key={line.key} className="flex min-w-0 items-center gap-1">
+          <FolderIcon aria-hidden className="size-3.5 shrink-0" />
+          <span className="min-w-0 truncate">
+            {gt("{name} works in {project}", { name: line.name, project: line.label })}
+          </span>
+        </li>
+      ))}
+    </ul>
+  );
+}
 
 const isMine = (message: LanGroupMessage, snapshot: LanGroupSnapshot) =>
   message.author.type === "member" && message.author.memberId === snapshot.me;
@@ -137,9 +173,11 @@ function ChatMessage({
         : gt("Reply to {name}: {text}", {
             name: actorName(snapshot.members, parent.author, m),
             text:
-              parent.text.length > QUOTE_LENGTH
-                ? `${parent.text.slice(0, QUOTE_LENGTH)}…`
-                : parent.text,
+              parent.text === "" && parent.attachments.length > 0
+                ? gt("[Image]", { $context: "a quoted chat message that is only images" })
+                : parent.text.length > QUOTE_LENGTH
+                  ? `${parent.text.slice(0, QUOTE_LENGTH)}…`
+                  : parent.text,
           });
   return (
     <article
@@ -168,7 +206,7 @@ function ChatMessage({
           </Button>
         </span>
       </div>
-      {message.text !== "" ? (
+      {message.text !== "" || (quote !== null && message.attachments.length > 0) ? (
         <div
           className={cn(
             "flex max-w-[80%] min-w-0 flex-col rounded-2xl bg-message px-3.5 py-2 text-sm leading-relaxed text-message-foreground whitespace-pre-wrap [overflow-wrap:anywhere]",
@@ -180,11 +218,21 @@ function ChatMessage({
               {quote}
             </span>
           ) : null}
-          <span>
-            <MessageText message={message} me={snapshot.me} candidates={candidates} />
-          </span>
+          {message.text !== "" ? (
+            <span>
+              <MessageText message={message} me={snapshot.me} candidates={candidates} />
+            </span>
+          ) : null}
         </div>
       ) : null}
+      {message.attachments.length > 0 ? (
+        <LanGroupImageGrid
+          groupId={groupId}
+          attachments={message.attachments}
+          className={cn("w-full", message.attachments.length === 1 ? "max-w-xs" : "max-w-sm")}
+        />
+      ) : null}
+      <PickedProjects message={message} snapshot={snapshot} />
       {card !== null ? <div className="w-full max-w-xl">{card}</div> : null}
     </article>
   );
@@ -347,6 +395,8 @@ export function LanGroupChat({
       <div className="chat-content-lane shrink-0 px-4 pb-4">
         <LanGroupComposer
           groupId={groupId}
+          group={snapshot.group}
+          members={snapshot.members}
           candidates={candidates.filter(
             (candidate) => candidate.key !== mentionKey({ type: "member", memberId: snapshot.me }),
           )}

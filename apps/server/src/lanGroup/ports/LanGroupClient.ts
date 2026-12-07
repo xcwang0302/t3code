@@ -1,4 +1,6 @@
 import type {
+  LanGroupAttachmentInput,
+  LanGroupAttachmentResult,
   LanGroupClientCommandInput,
   LanGroupCommandResult,
   LanGroupCreateInput,
@@ -29,5 +31,9 @@ export class LanGroupClient extends Context.Service<
     readonly command: (
       input: LanGroupClientCommandInput,
     ) => Effect.Effect<LanGroupCommandResult, LanGroupError>;
+    /** An image of the group: from this machine's store, or fetched from the host. */
+    readonly attachment: (
+      input: LanGroupAttachmentInput,
+    ) => Effect.Effect<LanGroupAttachmentResult, LanGroupError>;
   }
 >()("t3/lanGroup/ports/LanGroupClient") {}

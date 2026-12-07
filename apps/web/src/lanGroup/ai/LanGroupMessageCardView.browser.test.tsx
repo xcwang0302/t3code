@@ -55,3 +55,18 @@ it("lets the owner put a draft on the board, and opens a task from its progress 
   await userEvent.click(screen.getByRole("button", { name: "View" }).nth(1));
   expect(onOpenTask).toHaveBeenCalledWith("task-tests");
 });
+
+it("lets the person whose AI was asked accept on the task's card, without going to settings", async () => {
+  const client = createFakeLanGroupClient();
+  const decide = vi.spyOn(client, "decidePersonalAi");
+  setLanGroupClientForTesting(client);
+  using _client = { [Symbol.dispose]: () => setLanGroupClientForTesting(null) };
+  await using screen = await render(<Cards onOpenTask={() => undefined} />);
+
+  // The fake's machine has a request waiting for the 补导出测试 task's AI.
+  await expect.element(screen.getByText("张三 asked your AI for this.")).toBeVisible();
+  await userEvent.click(screen.getByRole("button", { name: "Accept" }));
+  expect(decide).toHaveBeenCalledWith({ jobId: "task-tests#0", decision: "accept" });
+  await expect.element(screen.getByRole("button", { name: "Accept" })).not.toBeInTheDocument();
+  await expect.element(screen.getByText("张三 asked your AI for this.")).not.toBeInTheDocument();
+});

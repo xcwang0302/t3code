@@ -8,6 +8,7 @@ import {
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Base64 from "effect/encoding/Base64";
 import * as Layer from "effect/Layer";
 import * as PubSub from "effect/PubSub";
 import * as Schedule from "effect/Schedule";
@@ -94,6 +95,28 @@ const makeClient = Effect.gen(function* () {
       scope,
     );
   }
+  // Every group hears which projects my AI works in when they change, and once at start; a
+  // joined group's link also says it each time it comes up.
+  yield* Effect.forkIn(
+    personalAi.subscribe().pipe(
+      Stream.map((state) => [state.settings.enabled, ...state.settings.projectIds].join("\n")),
+      Stream.changes,
+      Stream.runForEach(() =>
+        Effect.gen(function* () {
+          const groups = [
+            ...(yield* store.hostedGroups().pipe(Effect.orElseSucceed(() => []))).map(
+              (group) => group.groupId,
+            ),
+            ...links.summaries().map((summary) => summary.groupId),
+          ];
+          yield* Effect.forEach(groups, personalAi.announce, { discard: true });
+        }),
+      ),
+      Effect.ignoreCause,
+    ),
+    scope,
+  );
+
   // Also resends the owner's own undecided offers, in case one was lost when the server stopped.
   for (const group of hosted) {
     yield* Effect.forkIn(
@@ -212,6 +235,17 @@ const makeClient = Effect.gen(function* () {
       }
       if (!links.has(input.groupId)) return yield* notFound;
       return yield* links.command(input.groupId, input.requestId, input.command);
+    }),
+    attachment: Effect.fn("LanGroupClient.attachment")(function* (input) {
+      const file = (yield* store.bus.isHosted(input.groupId))
+        ? yield* store.getAttachment(input.groupId, input.attachmentId)
+        : links.has(input.groupId)
+          ? yield* links.attachment(input.groupId, input.attachmentId)
+          : yield* notFound;
+      if (file === null) {
+        return yield* new LanGroupError({ message: "No such attachment.", code: "not-found" });
+      }
+      return { name: file.name, mimeType: file.mimeType, base64: Base64.encode(file.data) };
     }),
   });
 });

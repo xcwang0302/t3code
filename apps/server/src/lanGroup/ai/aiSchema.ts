@@ -1,6 +1,8 @@
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import { addMissingColumns } from "../columns.ts";
+
 // Like the board, outside the numbered migrations so this fork never claims an upstream id.
 export const ensureLanGroupAiSchema = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
@@ -53,4 +55,12 @@ export const ensureLanGroupAiSchema = Effect.gen(function* () {
       auto_accept_from TEXT NOT NULL
     )
   `;
+  // Several projects may be opened to groups; `project_id` is the old single one.
+  yield* addMissingColumns("lan_group_ai_settings", [["project_ids_json", "TEXT"]]);
+  // project_id: the project the AI's owner picked on accepting. started_project: the one the job
+  // started in, as a LanGroupProjectRef, reported to the host.
+  yield* addMissingColumns("lan_group_ai_jobs", [
+    ["project_id", "TEXT"],
+    ["started_project", "TEXT"],
+  ]);
 });

@@ -464,7 +464,7 @@ it.live("张三 and 李四 split, build, return and pass Excel export on two mac
       );
       expect(hostSees.members.map((m) => [m.name, m.role, m.ai])).toEqual([
         ["张三", "owner", null],
-        ["李四", "member", { status: "idle" }],
+        ["李四", "member", { status: "idle", projects: [] }],
       ]);
       const memberSees = yield* viewOf(member, groupId);
       expect(memberSees.group.name).toBe(GROUP_NAME);
@@ -477,7 +477,7 @@ it.live("张三 and 李四 split, build, return and pass Excel export on two mac
       // works in 张三's project.
       yield* member.personalAi.update({
         enabled: true,
-        projectId: li.projectId,
+        projectIds: [li.projectId],
         autoAcceptFrom: [zhangsanOnList(groupId, owner)],
       });
       yield* send(host, groupId, { type: "group.update", groupAiProjectId: zhang.projectId });
@@ -795,7 +795,7 @@ it.live("李四's machine, off when his AI got a job, gets the offer again on re
       yield* before.client.join({ inviteUrl: invite, name: "李四" });
       yield* before.personalAi.update({
         enabled: true,
-        projectId: li.projectId,
+        projectIds: [li.projectId],
         autoAcceptFrom: [zhangsanOnList(groupId, owner)],
       });
       const lisi = yield* memberJoined(groupId, before);

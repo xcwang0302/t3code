@@ -80,5 +80,10 @@ export class LanGroupPersonalAi extends Context.Service<
     ) => Effect.Effect<LanGroupEmptyResult, LanGroupError>;
     /** Whether this machine offers its AI to groups, for the join request and ai.presence. */
     readonly offered: () => Effect.Effect<boolean>;
+    /**
+     * Sends the group ai.presence with the projects members may pick, even if it sent the same
+     * before: when the link to the group came up, or my settings changed. Never fails.
+     */
+    readonly announce: (groupId: LanGroupId) => Effect.Effect<void>;
   }
 >()("t3/lanGroup/ports/LanGroupAi/LanGroupPersonalAi") {}

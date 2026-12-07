@@ -103,9 +103,21 @@ const notJoined = new LanGroupError({
   code: "not-found",
 });
 
+interface HostResponse {
+  readonly status: number;
+  readonly contentType: string | null;
+  readonly contentDisposition: string | null;
+  readonly bytes: Uint8Array;
+}
+
 /** One request to a host over a connection whose certificate was checked before writing. */
-const hostRequest = (target: HostTarget, method: "GET" | "POST", path: string, payload?: string) =>
-  Effect.callback<{ readonly status: number; readonly body: string }, LanGroupError>((resume) => {
+const hostRequestBytes = (
+  target: HostTarget,
+  method: "GET" | "POST",
+  path: string,
+  payload?: string,
+) =>
+  Effect.callback<HostResponse, LanGroupError>((resume) => {
     const pinned = pinnedConnection(target.fingerprint);
     const request = NodeHttps.request(
       new URL(`${LAN_GROUP_HOST_PREFIX}${path}`, target.hostUrl),
@@ -135,7 +147,9 @@ const hostRequest = (target: HostTarget, method: "GET" | "POST", path: string, p
           resume(
             Effect.succeed({
               status: response.statusCode ?? 0,
-              body: Buffer.concat(chunks).toString("utf8"),
+              contentType: response.headers["content-type"] ?? null,
+              contentDisposition: response.headers["content-disposition"] ?? null,
+              bytes: new Uint8Array(Buffer.concat(chunks)),
             }),
           ),
         );
@@ -151,6 +165,25 @@ const hostRequest = (target: HostTarget, method: "GET" | "POST", path: string, p
       pinned.cancel();
     });
   });
+
+const hostRequest = (target: HostTarget, method: "GET" | "POST", path: string, payload?: string) =>
+  hostRequestBytes(target, method, path, payload).pipe(
+    Effect.map((response) => ({
+      status: response.status,
+      body: Buffer.from(response.bytes).toString("utf8"),
+    })),
+  );
+
+/** The file name in a Content-Disposition header the host wrote. */
+const dispositionName = (header: string | null) => {
+  const encoded = header?.match(/filename\*=UTF-8''([^;]+)/)?.[1];
+  if (encoded === undefined) return null;
+  try {
+    return decodeURIComponent(encoded);
+  } catch {
+    return null;
+  }
+};
 
 /** The host's answer, or its error as a LanGroupError. */
 const decodeReply = <A>(
@@ -259,6 +292,14 @@ export class LanGroupMemberLinks extends Context.Service<
     readonly leave: (groupId: LanGroupId) => Effect.Effect<void, LanGroupError>;
     readonly summaries: () => ReadonlyArray<LanGroupSummary>;
     readonly subscribe: (groupId: LanGroupId) => Stream.Stream<LanGroupStreamItem, LanGroupError>;
+    /** An uploaded file of the group, fetched from its host. */
+    readonly attachment: (
+      groupId: LanGroupId,
+      attachmentId: string,
+    ) => Effect.Effect<
+      { readonly name: string; readonly mimeType: string; readonly data: Uint8Array },
+      LanGroupError
+    >;
     readonly command: (
       groupId: LanGroupId,
       requestId: string,
@@ -276,6 +317,7 @@ const make = Effect.gen(function* () {
   const personalAi = yield* LanGroupPersonalAi;
   const changes = yield* PubSub.sliding<void>(1);
   const fibers = yield* FiberMap.make<string>();
+  const scope = yield* Effect.scope;
   const links = new Map<string, Link>();
 
   const target = (link: Link): HostTarget => ({
@@ -393,10 +435,11 @@ const make = Effect.gen(function* () {
 
   const runLink = Effect.fn("LanGroupMemberLinks.runLink")(function* (link: Link) {
     let failures = 0;
-    // The link to the host is up again; the host resends missed job offers on its side.
+    // The link to the host is up again; the host resends missed job offers on its side, and
+    // hears from here which projects my AI works in, in case it missed a change.
     const linkCameOnline = Effect.sync(() => {
       failures = 0;
-    });
+    }).pipe(Effect.andThen(Effect.forkIn(personalAi.announce(link.groupId), scope)), Effect.asVoid);
     while (true) {
       // Any fault short of being removed is retried; only leaving stops the link.
       const outcome = yield* Effect.scoped(connectOnce(link, linkCameOnline)).pipe(
@@ -498,8 +541,33 @@ const make = Effect.gen(function* () {
     return yield* decodeReply(response, decodeCommandResult);
   });
 
+  const attachment = Effect.fn("LanGroupMemberLinks.attachment")(function* (
+    groupId: LanGroupId,
+    attachmentId: string,
+  ) {
+    const link = links.get(groupId);
+    if (link === undefined) return yield* notJoined;
+    const response = yield* hostRequestBytes(
+      target(link),
+      "GET",
+      `/attachments/${encodeURIComponent(attachmentId)}`,
+    );
+    if (response.status !== 200) {
+      return yield* decodeReply(
+        { status: response.status, body: Buffer.from(response.bytes).toString("utf8") },
+        () => Effect.never,
+      );
+    }
+    return {
+      name: dispositionName(response.contentDisposition) ?? attachmentId,
+      mimeType: response.contentType?.split(";")[0]?.trim() || "application/octet-stream",
+      data: response.bytes,
+    };
+  });
+
   return LanGroupMemberLinks.of({
     has: (groupId) => links.has(groupId),
+    attachment,
     join,
     leave: Effect.fn("LanGroupMemberLinks.leave")(function* (groupId) {
       const link = links.get(groupId);

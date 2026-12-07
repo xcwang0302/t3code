@@ -4,6 +4,7 @@ import {
   LanGroupError,
   type LanGroupEvent,
   LanGroupId,
+  ProjectId,
   type LanGroupMember,
   LanGroupMemberId,
   type LanGroupTask,
@@ -33,7 +34,7 @@ const member = (id: LanGroupMemberId, role: "owner" | "member"): LanGroupMember 
   client: "desktop",
   online: true,
   joinedAt: "2026-12-04T01:00:00.000Z",
-  ai: { status: "idle" },
+  ai: { status: "idle", projects: [] },
 });
 
 const published: Array<{ readonly groupId: string; readonly event: LanGroupEvent }> = [];
@@ -80,6 +81,7 @@ const work = (
   assignee,
   waitsOn,
   reviews: [],
+  project: null,
 });
 
 const review = (ref: string, reviews: ReadonlyArray<string>): LanGroupDraftTask => ({
@@ -436,6 +438,56 @@ it.layer(layer)("LanGroupBoard", (it) => {
       const failed = yield* board.applyProgress(groupId, idOf("tests"), progress(1, "failed"));
       assert.strictEqual(failed.column, "doing");
       assert.strictEqual(failed.progress?.stage, "failed");
+    }),
+  );
+
+  it.effect("keeps an AI task's project: the one asked for, then the one it works in", () =>
+    Effect.gen(function* () {
+      const board = yield* LanGroupBoard;
+      const groupId = LanGroupId.make("group-projects");
+      const asked = { id: ProjectId.make("lisi-app"), label: "Li's app" };
+      const task = yield* board.createTask(groupId, {
+        title: "Fix the CSV header",
+        details: "",
+        acceptanceCriteria: [],
+        assignee: { type: "member-ai", memberId: LISI },
+        requestedBy: XIAOWANG,
+        sourceMessageId: null,
+        project: asked,
+      });
+      assert.deepStrictEqual(task.project, asked);
+      // A report without one leaves it; the AI's owner chose another on accepting.
+      yield* board.applyProgress(groupId, task.id, progress(0, "offered"));
+      assert.deepStrictEqual((yield* board.getTask(groupId, task.id)).project, asked);
+      const docs = { id: ProjectId.make("lisi-docs"), label: "Li's docs" };
+      const started = yield* board.applyProgress(groupId, task.id, progress(0, "started"), docs);
+      assert.deepStrictEqual(started.project, docs);
+      assert.deepStrictEqual((yield* board.getTask(groupId, task.id)).project, docs);
+
+      // A plan's AI tasks take the pick over when it is confirmed; a person's task has none.
+      const draft = yield* board.createDraft(groupId, {
+        title: "Docs",
+        requestedBy: OWNER,
+        sourceMessageId: null,
+        tasks: [
+          { ...work("ai", { type: "member-ai", memberId: LISI }), project: asked },
+          { ...work("me", { type: "member", memberId: XIAOWANG }), project: asked },
+        ],
+      });
+      yield* board.handleCommand(caller(groupId, OWNER), {
+        type: "draft.confirm",
+        draftId: draft.id,
+      });
+      const confirmed = (yield* board.snapshot(groupId)).tasks.filter(
+        (entry) => entry.draftId === draft.id,
+      );
+      assert.deepStrictEqual(
+        confirmed.map((entry) => [entry.title, entry.project]),
+        [
+          ["Task ai", asked],
+          ["Task me", null],
+        ],
+      );
     }),
   );
 

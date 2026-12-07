@@ -141,6 +141,7 @@ export const RPC_REQUIRED_SCOPES = {
   [WS_METHODS.lanGroupList]: AuthOrchestrationReadScope,
   [WS_METHODS.lanGroupSubscribe]: AuthOrchestrationReadScope,
   [WS_METHODS.lanGroupPersonalAiSubscribe]: AuthOrchestrationReadScope,
+  [WS_METHODS.lanGroupAttachment]: AuthOrchestrationReadScope,
   // Joining, writing to a group and deciding what this machine's AI does act as the owner.
   [WS_METHODS.lanGroupCreate]: AuthOrchestrationOperateScope,
   [WS_METHODS.lanGroupJoin]: AuthOrchestrationOperateScope,

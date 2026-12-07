@@ -1,5 +1,4 @@
 import {
-  type LanGroupAttachment,
   type LanGroupCommand,
   type LanGroupId,
   type LanGroupMember,
@@ -8,6 +7,7 @@ import {
   type LanGroupTask,
   type LanGroupTaskId,
   LAN_GROUP_RETURN_REASON_MAX_LENGTH,
+  lanGroupJobId,
 } from "@t3tools/contracts";
 import { useGT } from "gt-react";
 import {
@@ -29,10 +29,11 @@ import {
 import { Button } from "../../components/ui/button";
 import { Textarea } from "../../components/ui/textarea";
 import { cn } from "../../lib/utils";
-import { isLanGroupBrowserPage } from "../browserPage";
-import { sendLanGroupCommand } from "../client/hooks";
+import { RequestDecision } from "../ai/RequestDecision";
+import { sendLanGroupCommand, usePendingAiRequest } from "../client/hooks";
+import { LanGroupImageGrid } from "../shell/LanGroupImages";
+import { ProjectTag } from "../shell/projectBits";
 import {
-  attachmentUrl,
   assigneeView,
   canReturnReview,
   isAiWork,
@@ -126,6 +127,7 @@ export function LanGroupTaskDetail({
             {columnLabel}
           </span>
           <AssigneeLabel task={task} members={members} me={me} className="text-muted-foreground" />
+          {task.project === null ? null : <ProjectTag label={task.project.label} />}
           {task.round > 0 ? (
             <span className="rounded-full bg-secondary px-2 py-0.5 text-muted-foreground tabular-nums">
               {gt("Round {round}", { round: task.round + 1 })}
@@ -262,12 +264,19 @@ function SourceMessage({
 function AiWork({ task, heading }: { readonly task: LanGroupTask; readonly heading?: ReactNode }) {
   const gt = useGT();
   const progress = task.progress;
+  const pending = usePendingAiRequest(isAiWork(task) ? lanGroupJobId(task.id, task.round) : null);
   if (!isAiWork(task)) return null;
   return (
     <section className="mt-4 flex flex-col gap-1.5">
       {heading ?? (
         <h3 className="text-xs font-medium text-muted-foreground">{gt("What the AI did")}</h3>
       )}
+      {pending !== null ? (
+        <RequestDecision
+          request={pending}
+          note={gt("{name} asked your AI for this.", { name: pending.job.requestedBy.name })}
+        />
+      ) : null}
       {progress === null ? (
         <p className="text-xs text-muted-foreground">{gt("The AI has not started yet.")}</p>
       ) : (
@@ -300,38 +309,12 @@ function AiWork({ task, heading }: { readonly task: LanGroupTask; readonly headi
                 <ImageIcon aria-hidden className="size-3.5" />
                 {gt("Screenshots")}
               </span>
-              {progress.screenshots.map((attachment) => (
-                <Screenshot key={attachment.id} attachment={attachment} />
-              ))}
+              <LanGroupImageGrid groupId={task.groupId} attachments={progress.screenshots} />
             </div>
           ) : null}
         </>
       )}
     </section>
-  );
-}
-
-/** A screenshot where this page can reach the group's files, else its name. */
-function Screenshot({ attachment }: { readonly attachment: LanGroupAttachment }) {
-  const [broken, setBroken] = useState(false);
-  const url = attachmentUrl(attachment.id, isLanGroupBrowserPage());
-  if (url === null || broken) {
-    return (
-      <span className="flex min-w-0 items-center gap-1.5 rounded-md border border-border px-2 py-1 text-xs text-muted-foreground">
-        <ImageIcon aria-hidden className="size-3.5 shrink-0" />
-        <span className="truncate">{attachment.name}</span>
-      </span>
-    );
-  }
-  return (
-    <a href={url} target="_blank" rel="noreferrer">
-      <img
-        src={url}
-        alt={attachment.name}
-        onError={() => setBroken(true)}
-        className="block w-full rounded-md border border-input"
-      />
-    </a>
   );
 }
 
@@ -373,9 +356,8 @@ function TaskActions({
       setReason("");
     } catch (error) {
       setFailure(error instanceof Error ? error.message : String(error));
-    } finally {
-      setSaving(false);
     }
+    setSaving(false);
   };
 
   if (action === null && shownOutcome === null && blockedBy.length === 0) return null;

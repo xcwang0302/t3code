@@ -34,6 +34,8 @@ const message = (
   mentions: mentionsMe ? [{ type: "member", memberId: me }] : [{ type: "group-ai" }],
   replyTo: null,
   card: null,
+  attachments: [],
+  aiProjects: [],
   createdAt: "2026-12-04T00:00:00.000Z",
   updatedAt: "2026-12-04T00:00:00.000Z",
 });

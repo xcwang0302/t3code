@@ -7,6 +7,7 @@ import {
   LanGroupJobId,
   LanGroupJobStage,
   LanGroupChecksState,
+  LanGroupProjectRef,
   MessageId,
   ProjectId,
   ThreadId,
@@ -67,6 +68,10 @@ interface JobRow {
   readonly report_seq: number;
   readonly report_pending: number;
   readonly received_at: string;
+  /** My own pick on accepting; it wins over the sender's. */
+  readonly project_id: string | null;
+  /** The project the job started in, JSON of a LanGroupProjectRef. */
+  readonly started_project: string | null;
 }
 
 const StoredReport = Schema.Struct({
@@ -86,6 +91,12 @@ const JobJson = Schema.fromJsonString(LanGroupJob);
 const writeJob = Schema.encodeEffect(JobJson);
 const readJob = Schema.decodeEffect(JobJson);
 const decodeJob = (row: JobRow) => readJob(row.job).pipe(Effect.orDie);
+const ProjectRefJson = Schema.fromJsonString(LanGroupProjectRef);
+const readProjectRef = Schema.decodeOption(ProjectRefJson);
+const writeProjectRef = Schema.encodeEffect(ProjectRefJson);
+const ProjectIdsJson = Schema.fromJsonString(Schema.Array(ProjectId));
+const readProjectIds = Schema.decodeOption(ProjectIdsJson);
+const writeProjectIds = Schema.encodeEffect(ProjectIdsJson);
 const EntriesJson = Schema.fromJsonString(Schema.Array(LanGroupAutoAcceptEntry));
 const readEntries = Schema.decodeEffect(EntriesJson);
 const writeEntries = Schema.encodeEffect(EntriesJson);
@@ -101,7 +112,7 @@ const CATCH_UP_EVERY = Duration.minutes(1);
 
 const DEFAULT_SETTINGS: LanGroupPersonalAiSettings = {
   enabled: true,
-  projectId: null,
+  projectIds: [],
   autoAcceptFrom: [],
 };
 
@@ -137,7 +148,8 @@ export const makeExecutor = Effect.gen(function* () {
   const version = yield* SubscriptionRef.make(0);
   // The newest job of each thread, for the thread's domain events.
   const watched = new Map<string, LanGroupJobId>();
-  const presence = new Map<string, LanGroupAiStatus>();
+  // What each group last heard of this machine's AI, so the same presence is not sent again.
+  const presence = new Map<string, string>();
 
   const now = DateTime.now.pipe(Effect.map(DateTime.formatIso));
   const changed = SubscriptionRef.update(version, (value) => value + 1);
@@ -150,13 +162,24 @@ export const makeExecutor = Effect.gen(function* () {
     const rows = yield* sql<{
       readonly enabled: number;
       readonly project_id: string | null;
+      readonly project_ids_json: string | null;
       readonly auto_accept_from: string;
-    }>`SELECT enabled, project_id, auto_accept_from FROM lan_group_ai_settings WHERE id = 1`;
+    }>`
+      SELECT enabled, project_id, project_ids_json, auto_accept_from
+      FROM lan_group_ai_settings WHERE id = 1
+    `;
     const row = rows[0];
     if (row === undefined) return DEFAULT_SETTINGS;
+    // Saved before several projects could be opened: the one project, if any.
+    const projectIds =
+      row.project_ids_json !== null
+        ? Option.getOrElse(readProjectIds(row.project_ids_json), () => [])
+        : row.project_id === null
+          ? []
+          : [ProjectId.make(row.project_id)];
     return {
       enabled: row.enabled === 1,
-      projectId: row.project_id === null ? null : ProjectId.make(row.project_id),
+      projectIds,
       autoAcceptFrom: yield* readEntries(row.auto_accept_from).pipe(Effect.orDie),
     } satisfies LanGroupPersonalAiSettings;
   });
@@ -183,10 +206,17 @@ export const makeExecutor = Effect.gen(function* () {
     const row = yield* getRow(jobId);
     const last = row === null ? null : parseReport(row.last_report);
     if (row === null || row.report_pending === 0 || last === null) return;
+    const project =
+      row.started_project === null ? Option.none() : readProjectRef(row.started_project);
     const sent = yield* uplink
       .send(LanGroupId.make(row.group_id), {
         type: "job.report",
-        report: { jobId: LanGroupJobId.make(row.job_id), ...last, seq: row.report_seq },
+        report: {
+          jobId: LanGroupJobId.make(row.job_id),
+          ...last,
+          ...(Option.isSome(project) ? { project: project.value } : {}),
+          seq: row.report_seq,
+        },
       })
       .pipe(Effect.result);
     if (sent._tag === "Failure") {
@@ -205,21 +235,58 @@ export const makeExecutor = Effect.gen(function* () {
   const report = (jobId: string, next: JobProgressReport) =>
     queueReport(jobId, next).pipe(Effect.andThen(deliver(jobId)));
 
-  /** ai.presence for a group, when whether this machine works for it changed. */
+  /** The projects my AI works in, with their names here; ones no longer here are left out. */
+  const openedProjects = Effect.fn("LanGroupJobs.openedProjects")(function* (
+    projectIds: ReadonlyArray<ProjectId>,
+  ) {
+    const refs: Array<LanGroupProjectRef> = [];
+    for (const id of projectIds) {
+      const label = yield* threadDefaults.projectTitle(id);
+      if (label !== null) refs.push({ id, label });
+    }
+    return refs;
+  });
+
+  /**
+   * ai.presence for a group, when what it knows of this machine's AI changed: whether it works,
+   * and the projects members may pick for it.
+   */
   const updatePresence = Effect.fn("LanGroupJobs.updatePresence")(function* (groupId: string) {
     const rows = yield* sql<{ readonly working: number }>`
       SELECT COUNT(*) AS working FROM lan_group_ai_jobs
       WHERE group_id = ${groupId} AND status = 'running'
     `;
     const status: LanGroupAiStatus = (rows[0]?.working ?? 0) > 0 ? "working" : "idle";
-    if (presence.get(groupId) === status) return;
     const group = LanGroupId.make(groupId);
-    const offered = (yield* bus.isHosted(group)) || (yield* readSettings).enabled;
-    yield* uplink.send(group, { type: "ai.presence", offered, status }).pipe(
-      Effect.tap(() => Effect.sync(() => presence.set(groupId, status))),
+    const settings = yield* readSettings;
+    const offered = (yield* bus.isHosted(group)) || settings.enabled;
+    const projects = settings.enabled ? yield* openedProjects(settings.projectIds) : [];
+    const key = [
+      offered,
+      status,
+      ...projects.map((project) => `${project.id}=${project.label}`),
+    ].join("\n");
+    if (presence.get(groupId) === key) return;
+    yield* uplink.send(group, { type: "ai.presence", offered, status, projects }).pipe(
+      Effect.tap(() => Effect.sync(() => presence.set(groupId, key))),
       Effect.catch((cause) => Effect.logWarning("LAN group AI presence not sent", { cause })),
     );
   });
+
+  /** Tells a group about this machine's AI again, as when its link to the host came back. */
+  const announce = (groupId: LanGroupId) =>
+    lock
+      .withPermit(
+        Effect.suspend(() => {
+          presence.delete(groupId);
+          return updatePresence(groupId);
+        }),
+      )
+      .pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("LAN group AI presence not sent", { cause }),
+        ),
+      );
 
   const newestRunReply = Effect.fn("LanGroupJobs.newestRunReply")(function* (
     threadId: ThreadId,
@@ -273,10 +340,41 @@ export const makeExecutor = Effect.gen(function* () {
     if (status !== row.status) yield* updatePresence(row.group_id);
   });
 
-  const projectFor = Effect.fn("LanGroupJobs.projectFor")(function* (job: LanGroupJob) {
+  /** The projects this AI may be asked to work in, the default first. */
+  const allowedProjects = Effect.fn("LanGroupJobs.allowedProjects")(function* (job: LanGroupJob) {
     return job.ai.type === "group-ai"
-      ? yield* bus.getGroupAiProjectId(job.groupId)
-      : (yield* readSettings).projectId;
+      ? (yield* bus.getGroupAiProjects(job.groupId)).map((project) => project.id)
+      : (yield* readSettings).projectIds;
+  });
+
+  /**
+   * Where the job works: my own pick on accepting, else the sender's if I still open it, else my
+   * default. Null waits until a project is set.
+   */
+  const projectFor = Effect.fn("LanGroupJobs.projectFor")(function* (
+    row: Pick<JobRow, "project_id">,
+    job: LanGroupJob,
+  ) {
+    if (row.project_id !== null) return ProjectId.make(row.project_id);
+    const allowed = yield* allowedProjects(job);
+    const picked = job.project?.id;
+    if (picked !== undefined && allowed.includes(picked)) return picked;
+    return allowed[0] ?? null;
+  });
+
+  /** The project with its name here, for the request list. */
+  const projectRefFor = Effect.fn("LanGroupJobs.projectRefFor")(function* (
+    row: JobRow,
+    job: LanGroupJob,
+  ) {
+    if (row.started_project !== null) {
+      const started = readProjectRef(row.started_project);
+      if (Option.isSome(started)) return started.value;
+    }
+    const id = yield* projectFor(row, job);
+    if (id === null) return null;
+    const label = (yield* threadDefaults.projectTitle(id)) ?? "";
+    return { id, label } satisfies LanGroupProjectRef;
   });
 
   /** Whether the job starts without asking: the group's direct commanders, or my own list. */
@@ -344,7 +442,7 @@ export const makeExecutor = Effect.gen(function* () {
       yield* report(job.id, reportOf("waiting-approval"));
       return;
     }
-    const projectId = yield* projectFor(job);
+    const projectId = yield* projectFor(row, job);
     if (projectId === null) {
       yield* report(job.id, reportOf("waiting-approval"));
       return;
@@ -393,9 +491,14 @@ export const makeExecutor = Effect.gen(function* () {
       return;
     }
     const threadId = started.success;
+    const startedIn = yield* writeProjectRef({
+      id: projectId,
+      label: (yield* threadDefaults.projectTitle(projectId)) ?? "",
+    }).pipe(Effect.orDie);
     yield* sql`
       UPDATE lan_group_ai_jobs
-      SET status = 'running', thread_id = ${threadId}, updated_at = ${yield* now}
+      SET status = 'running', thread_id = ${threadId}, started_project = ${startedIn},
+        updated_at = ${yield* now}
       WHERE job_id = ${job.id}
     `;
     watched.set(threadId, job.id);
@@ -502,14 +605,16 @@ export const makeExecutor = Effect.gen(function* () {
       LIMIT ${REQUESTS_SHOWN}
     `;
     const requests = yield* Effect.forEach(rows, (row) =>
-      decodeJob(row).pipe(
-        Effect.map((job): LanGroupAiRequest => ({
+      Effect.gen(function* () {
+        const job = yield* decodeJob(row);
+        return {
           job,
+          project: yield* projectRefFor(row, job),
           status: row.status,
           threadId: row.thread_id === null ? null : ThreadId.make(row.thread_id),
           decidedAt: row.decided_at,
-        })),
-      ),
+        } satisfies LanGroupAiRequest;
+      }),
     );
     // Members of joined groups are known from the requests they sent and from my own list.
     const known = new Map<string, LanGroupAutoAcceptEntry>();
@@ -536,6 +641,14 @@ export const makeExecutor = Effect.gen(function* () {
   const decide = Effect.fn("LanGroupPersonalAi.decide")(function* (
     input: LanGroupPersonalAiDecideInput,
   ) {
+    // Accepting may put the job in another project of mine than the one asked for.
+    const projectId = input.decision === "accept" ? (input.projectId ?? null) : null;
+    if (projectId !== null && (yield* threadDefaults.projectTitle(projectId)) === null) {
+      return yield* new LanGroupError({
+        message: "That project is not on this computer.",
+        code: "invalid",
+      });
+    }
     const decided = yield* lock.withPermit(
       Effect.gen(function* () {
         const row = yield* getRow(input.jobId);
@@ -545,6 +658,18 @@ export const makeExecutor = Effect.gen(function* () {
             code: "not-found",
           });
         }
+        const at = yield* now;
+        // Accepted, and not started yet (it waits for a project): only the project can change.
+        const waitingAccepted =
+          row.status === "pending" && (row.decision === "accept" || row.decision === "auto");
+        if (input.decision === "accept" && waitingAccepted) {
+          if (projectId === null || projectId === row.project_id) return null;
+          yield* sql`
+            UPDATE lan_group_ai_jobs SET project_id = ${projectId}, updated_at = ${at}
+            WHERE job_id = ${row.job_id}
+          `;
+          return { groupId: LanGroupId.make(row.group_id), tellHost: false };
+        }
         if (row.decision === input.decision) return null;
         if (row.status !== "pending" || row.decision !== null) {
           return yield* new LanGroupError({
@@ -552,24 +677,30 @@ export const makeExecutor = Effect.gen(function* () {
             code: "conflict",
           });
         }
-        const at = yield* now;
         // My answer counts here first; the host hears it when it can.
         yield* sql`
           UPDATE lan_group_ai_jobs
           SET decision = ${input.decision}, decided_at = ${at}, updated_at = ${at},
-            status = ${input.decision === "decline" ? "declined" : "pending"}
+            status = ${input.decision === "decline" ? "declined" : "pending"},
+            project_id = ${projectId ?? row.project_id}
           WHERE job_id = ${row.job_id}
         `;
         if (input.decision === "decline") yield* queueReport(row.job_id, reportOf("declined"));
-        return LanGroupId.make(row.group_id);
+        return { groupId: LanGroupId.make(row.group_id), tellHost: true };
       }),
     );
     if (decided === null) return {} satisfies LanGroupEmptyResult;
     yield* changed;
-    yield* background.run(
-      "decide",
-      uplink.send(decided, { type: "job.decide", jobId: input.jobId, decision: input.decision }),
-    );
+    if (decided.tellHost) {
+      yield* background.run(
+        "decide",
+        uplink.send(decided.groupId, {
+          type: "job.decide",
+          jobId: input.jobId,
+          decision: input.decision,
+        }),
+      );
+    }
     yield* background.run(
       "job",
       input.decision === "decline" ? lock.withPermit(deliver(input.jobId)) : advance(input.jobId),
@@ -581,30 +712,32 @@ export const makeExecutor = Effect.gen(function* () {
     settings: LanGroupPersonalAiSettings,
   ) {
     const before = yield* readSettings;
+    const projectIds = [...new Set(settings.projectIds)];
     yield* sql`
-        INSERT INTO lan_group_ai_settings (id, enabled, project_id, auto_accept_from)
-        VALUES (1, ${settings.enabled ? 1 : 0}, ${settings.projectId},
+        INSERT INTO lan_group_ai_settings
+          (id, enabled, project_id, project_ids_json, auto_accept_from)
+        VALUES (1, ${settings.enabled ? 1 : 0}, ${projectIds[0] ?? null},
+          ${yield* writeProjectIds(projectIds).pipe(Effect.orDie)},
           ${yield* writeEntries(settings.autoAcceptFrom).pipe(Effect.orDie)})
         ON CONFLICT (id) DO UPDATE SET enabled = excluded.enabled,
-          project_id = excluded.project_id, auto_accept_from = excluded.auto_accept_from
+          project_id = excluded.project_id, project_ids_json = excluded.project_ids_json,
+          auto_accept_from = excluded.auto_accept_from
       `;
     yield* changed;
-    const newProject = settings.projectId !== null && settings.projectId !== before.projectId;
-    if (newProject || (settings.enabled && !before.enabled)) {
+    const newProjects = projectIds.some((id) => !before.projectIds.includes(id));
+    if (newProjects || (settings.enabled && !before.enabled)) {
       yield* background.run("resume", resumeWaiting(null));
     }
-    if (settings.enabled !== before.enabled) {
-      const groups = yield* sql<{ readonly group_id: string }>`
-          SELECT DISTINCT group_id FROM lan_group_ai_jobs
-        `;
-      for (const { group_id } of groups) presence.delete(group_id);
-      yield* background.run(
-        "presence",
-        lock.withPermit(
-          Effect.forEach(groups, ({ group_id }) => updatePresence(group_id), { discard: true }),
-        ),
-      );
-    }
+    // Groups with jobs hear it here; the host line tells every other group (see `announce`).
+    const groups = yield* sql<{ readonly group_id: string }>`
+        SELECT DISTINCT group_id FROM lan_group_ai_jobs
+      `;
+    yield* background.run(
+      "presence",
+      lock.withPermit(
+        Effect.forEach(groups, ({ group_id }) => updatePresence(group_id), { discard: true }),
+      ),
+    );
     return yield* readState;
   }, Effect.mapError(unavailable));
 
@@ -688,6 +821,6 @@ export const makeExecutor = Effect.gen(function* () {
     receive,
     onDomainEvent,
     resumeWaiting: (groupId: LanGroupId) => resumeWaiting(groupId).pipe(Effect.ignoreCause),
-    personalAi: { subscribe, update, decide, offered },
+    personalAi: { subscribe, update, decide, offered, announce },
   };
 });

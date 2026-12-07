@@ -13,25 +13,20 @@ import { useRef, useState, type ReactNode } from "react";
 import { Button } from "../../components/ui/button";
 import { Checkbox } from "../../components/ui/checkbox";
 import { Input } from "../../components/ui/input";
-import {
-  Select,
-  SelectItem,
-  SelectPopup,
-  SelectTrigger,
-  SelectValue,
-} from "../../components/ui/select";
 import { SettingsGroup } from "../../components/settings/SettingsGroup";
 import { WorkspacePageContainer } from "../../components/WorkspacePageContainer";
 import { requestConfirmDialog } from "../../confirmDialog";
 import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
-import { useProjects } from "../../state/entities";
-import { usePrimaryEnvironmentId } from "../../state/environments";
 import { sendLanGroupCommand } from "../client/hooks";
 import { toastLanGroupFailure } from "./feedback";
 import { useGroupAis } from "./LanGroupMembersPanel";
 import type { LanGroupSurface } from "./LanGroupView";
 import { MemberMark, PresenceLabel } from "./memberBits";
 import { memberName } from "./names";
+import { ProjectChecklist, useLocalProjects } from "./projectBits";
+
+const sameOrder = <A,>(a: ReadonlyArray<A>, b: ReadonlyArray<A>) =>
+  a.length === b.length && a.every((value, index) => b[index] === value);
 
 const sameMembers = (a: ReadonlyArray<LanGroupMemberId>, b: ReadonlyArray<LanGroupMemberId>) =>
   a.length === b.length && a.every((id) => b.includes(id));
@@ -215,41 +210,41 @@ function MemberRows({ groupId, snapshot }: { groupId: LanGroupId; snapshot: LanG
   );
 }
 
-/** The group AI's project, picked from this computer's projects; only the owner's app has them. */
-function ProjectPicker({ groupId, label }: { groupId: LanGroupId; label: string | null }) {
-  const gt = useGT();
+/**
+ * The projects opened to the group AI, ticked from this computer's projects; only the owner's app
+ * has them. Members pick one when they ask the group AI for work.
+ */
+function GroupAiProjects({
+  groupId,
+  snapshot,
+}: {
+  groupId: LanGroupId;
+  snapshot: LanGroupSnapshot;
+}) {
   const update = useGroupUpdate(groupId);
-  const primaryEnvironmentId = usePrimaryEnvironmentId();
-  const projects = useProjects().filter(
-    (project) =>
-      project.environmentId === primaryEnvironmentId &&
-      project.isScratch !== true &&
-      (project.archivedAt ?? null) === null,
-  );
-  const current = projects.find((project) => project.title === label)?.id ?? null;
-  const titles = new Map(projects.map((project) => [project.id as string, project.title]));
+  const projects = useLocalProjects();
+  const confirmed = snapshot.group.groupAi.projects.map((project) => project.id);
+  // Ticks not yet back from the host, so a quick second tick builds on the first.
+  const [pending, setPending] = useState<ReadonlyArray<ProjectId> | null>(null);
+  const sendQueue = useRef<Promise<unknown>>(Promise.resolve());
+  if (pending !== null && sameOrder(pending, confirmed)) setPending(null);
+  const selected = pending ?? confirmed;
   return (
-    <Select
-      value={current}
-      onValueChange={(value) =>
-        void update({ type: "group.update", groupAiProjectId: (value as ProjectId | null) ?? null })
-      }
-    >
-      <SelectTrigger size="sm" className="min-w-48" aria-label={gt("Group AI project")}>
-        <SelectValue>
-          {(value: string | null) =>
-            value === null ? (label ?? gt("Choose a project")) : (titles.get(value) ?? value)
-          }
-        </SelectValue>
-      </SelectTrigger>
-      <SelectPopup align="end" alignItemWithTrigger={false}>
-        {projects.map((project) => (
-          <SelectItem key={project.id} value={project.id}>
-            {project.title}
-          </SelectItem>
-        ))}
-      </SelectPopup>
-    </Select>
+    <div className="px-4 pb-3">
+      <ProjectChecklist
+        projects={projects}
+        selected={selected}
+        onChange={(next) => {
+          setPending(next);
+          // One at a time, in the order ticked, so the host ends on the last list.
+          sendQueue.current = sendQueue.current.then(() =>
+            update({ type: "group.update", groupAiProjectIds: [...next] }).then((result) => {
+              if (result === undefined) setPending(null);
+            }),
+          );
+        }}
+      />
+    </div>
   );
 }
 
@@ -265,7 +260,11 @@ function GroupAiRows({
   const gt = useGT();
   const isOwner = snapshot.me === snapshot.group.ownerMemberId;
   const ownerName = memberName(snapshot.members, snapshot.group.ownerMemberId);
-  const { projectLabel } = snapshot.group.groupAi;
+  const groupAiProjects = snapshot.group.groupAi.projects;
+  const projectLabels =
+    groupAiProjects.length > 0
+      ? groupAiProjects.map((project) => project.label).join(", ")
+      : snapshot.group.groupAi.projectLabel;
   // Ticks not yet back from the host, so a quick second tick builds on the first.
   const [pending, setPending] = useState<ReadonlyArray<LanGroupMemberId> | null>(null);
   const sendQueue = useRef<Promise<unknown>>(Promise.resolve());
@@ -295,21 +294,20 @@ function GroupAiRows({
   return (
     <>
       <Row
-        title={gt("Project")}
+        title={gt("Projects", { $context: "the projects the group AI can work in" })}
         description={gt(
-          "The group AI works in this project on {name}'s computer, with {name}'s account.",
-          {
-            name: ownerName,
-          },
+          "The group AI works in these projects on {name}'s computer, with {name}'s account. Whoever asks it for work picks one; the default is used otherwise.",
+          { name: ownerName },
         )}
         control={
-          isOwner && surface === "app" ? (
-            <ProjectPicker groupId={groupId} label={projectLabel} />
-          ) : (
-            <span className="text-sm">{projectLabel ?? gt("Not chosen yet")}</span>
+          isOwner && surface === "app" ? null : (
+            <span className="text-sm">{projectLabels ?? gt("Not chosen yet")}</span>
           )
         }
       />
+      {isOwner && surface === "app" ? (
+        <GroupAiProjects groupId={groupId} snapshot={snapshot} />
+      ) : null}
       <Row
         title={gt("Who can command the group AI directly")}
         description={

@@ -1,6 +1,10 @@
 import {
   LAN_GROUP_ATTACHMENT_MAX_BYTES,
+  LAN_GROUP_IMAGE_MIME_TYPES,
+  LAN_GROUP_MEMBER_UPLOAD_MAX_BYTES,
+  type LanGroupAiProject,
   type LanGroupAssignee,
+  type LanGroupAttachmentId,
   type LanGroupCommand,
   type LanGroupCommandResult,
   type LanGroupCommandType,
@@ -9,8 +13,10 @@ import {
   type LanGroupJobId,
   type LanGroupMemberId,
   type LanGroupMention,
+  type LanGroupProjectRef,
   type LanGroupSnapshot,
   LanGroupTaskId,
+  type ProjectId,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -40,7 +46,7 @@ type Rule =
   | "the review's person"
   | "a desktop member, about its own AI"
   | "the machine running the job's AI"
-  | "a machine whose AI has work in progress";
+  | "any member; other files only from a machine whose AI has work in progress";
 
 /**
  * Who may send each command (design section 6). `member.remove` naming yourself is leaving the
@@ -60,7 +66,7 @@ const PERMISSIONS: { readonly [Type in LanGroupCommandType]: Rule } = {
   "ai.presence": "a desktop member, about its own AI",
   "job.decide": "the machine running the job's AI",
   "job.report": "the machine running the job's AI",
-  "attachment.upload": "a machine whose AI has work in progress",
+  "attachment.upload": "any member; other files only from a machine whose AI has work in progress",
 };
 
 // Commands whose writes are all this line's run in one transaction with their request id, so a
@@ -84,6 +90,8 @@ const HeldGroupLocks = Context.Reference<ReadonlySet<string>>(
 
 const mentionKey = (mention: LanGroupMention) =>
   mention.type === "group-ai" ? "group-ai" : `${mention.type}:${mention.memberId}`;
+
+const isImage = (mimeType: string) => LAN_GROUP_IMAGE_MIME_TYPES.includes(mimeType.toLowerCase());
 
 /** Whether the AI a task or job is for runs on the caller's machine (the host for the group AI). */
 const runsAi = (caller: MemberState, assignee: LanGroupAssignee) =>
@@ -177,7 +185,9 @@ export const makeDispatcher = Effect.fn("LanGroupHost.makeDispatcher")(function*
   ) {
     const { tasks } = yield* board.snapshot(caller.groupId);
     if (!tasks.some((task) => task.column === "doing" && runsAi(caller, task.assignee))) {
-      return yield* forbidden("Only a machine whose AI has work in progress can upload.");
+      return yield* forbidden(
+        "Only images can be sent to the chat. Other files come from an AI at work.",
+      );
     }
   });
 
@@ -217,7 +227,8 @@ export const makeDispatcher = Effect.fn("LanGroupHost.makeDispatcher")(function*
           return yield* requireAiRunner(caller, command.report.jobId);
         }
         return;
-      case "a machine whose AI has work in progress":
+      case "any member; other files only from a machine whose AI has work in progress":
+        if (command.type === "attachment.upload" && isImage(command.mimeType)) return;
         return yield* requireWorkInProgress(caller);
     }
   });
@@ -230,6 +241,73 @@ export const makeDispatcher = Effect.fn("LanGroupHost.makeDispatcher")(function*
     if (memberIds.some((memberId) => !members.has(memberId))) {
       return yield* invalid("That names someone who is not in the group.");
     }
+  });
+
+  /** The sender's own uploaded images, in the order given; anything else is refused. */
+  const messageImages = Effect.fn("LanGroupHost.messageImages")(function* (
+    caller: MemberState,
+    attachmentIds: ReadonlyArray<LanGroupAttachmentId>,
+  ) {
+    const ids = [...new Set(attachmentIds)];
+    const found = yield* store.attachmentsOf(caller.groupId, ids);
+    if (
+      found.length !== ids.length ||
+      found.some((entry) => entry.uploadedBy !== caller.memberId || !isImage(entry.mimeType))
+    ) {
+      return yield* invalid("An image of this message is not one you uploaded to the group.");
+    }
+    return found.map(({ uploadedBy: _uploadedBy, ...attachment }) => attachment);
+  });
+
+  /**
+   * The projects picked for the AIs the message asks: one per AI it mentions, from the projects
+   * that AI's owner opened. A pick for an AI it does not mention is dropped.
+   */
+  const messageAiProjects = Effect.fn("LanGroupHost.messageAiProjects")(function* (
+    groupId: LanGroupId,
+    mentions: ReadonlyArray<LanGroupMention>,
+    picks: ReadonlyArray<LanGroupAiProject>,
+  ) {
+    const mentioned = new Set(mentions.filter((m) => m.type !== "member").map(mentionKey));
+    const kept = new Map<string, LanGroupAiProject>();
+    for (const pick of picks) {
+      const key = mentionKey(pick.ai);
+      if (mentioned.has(key) && !kept.has(key)) kept.set(key, pick);
+    }
+    if (kept.size === 0) return [];
+    const group = yield* store.bus.getGroup(groupId);
+    const members = yield* store.bus.listMembers(groupId);
+    for (const pick of kept.values()) {
+      const ai = pick.ai;
+      const opened: ReadonlyArray<LanGroupProjectRef> =
+        ai.type === "group-ai"
+          ? group.groupAi.projects
+          : (members.find((member) => member.id === ai.memberId)?.ai?.projects ?? []);
+      if (!opened.some((project) => project.id === pick.projectId)) {
+        return yield* invalid("That project is not one this AI works in.");
+      }
+    }
+    return [...kept.values()];
+  });
+
+  /** The host projects with these ids, with their names; one not on this machine is refused. */
+  const hostProjects = Effect.fn("LanGroupHost.hostProjects")(function* (
+    projectIds: ReadonlyArray<ProjectId>,
+  ) {
+    const refs: Array<LanGroupProjectRef> = [];
+    for (const projectId of new Set(projectIds)) {
+      const project = yield* projects
+        .get(projectId)
+        .pipe(
+          Effect.mapError(
+            () =>
+              new LanGroupError({ message: "Could not read the project.", code: "unavailable" }),
+          ),
+        );
+      if (Option.isNone(project)) return yield* invalid("That project is not on this machine.");
+      refs.push({ id: projectId, label: project.value.title });
+    }
+    return refs;
   });
 
   /** Runs an authorized command; `followUp` runs once its writes are committed. */
@@ -254,11 +332,18 @@ export const makeDispatcher = Effect.fn("LanGroupHost.makeDispatcher")(function*
         if (command.replyTo !== null && !(yield* store.messageExists(groupId, command.replyTo))) {
           return yield* invalid("The message this replies to is not in the group.");
         }
+        const attachments = yield* messageImages(caller, command.attachments ?? []);
+        if (command.text.trim() === "" && attachments.length === 0) {
+          return yield* invalid("The message is empty.");
+        }
+        const aiProjects = yield* messageAiProjects(groupId, mentions, command.aiProjects ?? []);
         const message = yield* store.bus.postMessage(groupId, {
           author: { type: "member", memberId },
           text: command.text,
           mentions,
           replyTo: command.replyTo,
+          attachments,
+          aiProjects,
         });
         // Only people's messages reach the AI, so AI messages never wake an AI.
         return {
@@ -279,33 +364,20 @@ export const makeDispatcher = Effect.fn("LanGroupHost.makeDispatcher")(function*
         if (command.directCommanders !== undefined) {
           yield* requireMembers(groupId, command.directCommanders);
         }
-        const projectId = command.groupAiProjectId;
-        // Members see the project's name; its id stays on the host.
-        const project =
-          projectId === undefined || projectId === null
-            ? Option.none()
-            : yield* projects.get(projectId).pipe(
-                Effect.mapError(
-                  () =>
-                    new LanGroupError({
-                      message: "Could not read the project.",
-                      code: "unavailable",
-                    }),
-                ),
-              );
-        if (projectId !== undefined && projectId !== null && Option.isNone(project)) {
-          return yield* invalid("That project is not on this machine.");
-        }
+        // The list wins; a single id is the list of that one, or none.
+        const projectIds =
+          command.groupAiProjectIds ??
+          (command.groupAiProjectId === undefined
+            ? undefined
+            : command.groupAiProjectId === null
+              ? []
+              : [command.groupAiProjectId]);
+        // Members see the projects' names and pick from them; the ids are the host's.
+        const groupAiProjects =
+          projectIds === undefined ? undefined : yield* hostProjects(projectIds);
         yield* store.updateGroup(groupId, {
           ...(command.name === undefined ? {} : { name: command.name }),
-          ...(projectId === undefined
-            ? {}
-            : {
-                groupAiProject: {
-                  id: projectId,
-                  label: Option.isSome(project) ? project.value.title : null,
-                },
-              }),
+          ...(groupAiProjects === undefined ? {} : { groupAiProjects }),
           ...(command.directCommanders === undefined
             ? {}
             : { directCommanders: command.directCommanders }),
@@ -330,7 +402,13 @@ export const makeDispatcher = Effect.fn("LanGroupHost.makeDispatcher")(function*
         return { result: {} };
       }
       case "ai.presence":
-        yield* store.setAiPresence(groupId, memberId, command.offered, command.status);
+        yield* store.setAiPresence(
+          groupId,
+          memberId,
+          command.offered,
+          command.status,
+          command.projects,
+        );
         return { result: {} };
       case "job.decide":
       case "job.report":
@@ -340,6 +418,10 @@ export const makeDispatcher = Effect.fn("LanGroupHost.makeDispatcher")(function*
         if (Result.isFailure(data)) return yield* invalid("The attachment is not valid base64.");
         if (data.success.byteLength > LAN_GROUP_ATTACHMENT_MAX_BYTES) {
           return yield* invalid("The attachment is too large.");
+        }
+        const uploaded = yield* store.uploadedBytes(groupId, memberId);
+        if (uploaded + data.success.byteLength > LAN_GROUP_MEMBER_UPLOAD_MAX_BYTES) {
+          return yield* invalid("You have uploaded as much as this group keeps for one member.");
         }
         const attachmentId = yield* store.putAttachment(groupId, memberId, {
           name: command.name,

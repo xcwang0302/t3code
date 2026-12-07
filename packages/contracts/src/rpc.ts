@@ -523,6 +523,8 @@ import {
   BoardMutationResult,
 } from "./board.ts";
 import {
+  LanGroupAttachmentInput,
+  LanGroupAttachmentResult,
   LanGroupClientCommandInput,
   LanGroupCommandResult,
   LanGroupCreateInput,
@@ -715,6 +717,7 @@ export const WS_METHODS = {
   lanGroupPersonalAiSubscribe: "lanGroup.personalAi.subscribe",
   lanGroupPersonalAiUpdate: "lanGroup.personalAi.update",
   lanGroupPersonalAiDecide: "lanGroup.personalAi.decide",
+  lanGroupAttachment: "lanGroup.attachment",
 
   workflowsSubscribe: "workflows.subscribe",
   workflowsCounts: "workflows.counts",
@@ -2520,6 +2523,12 @@ const WsLanGroupPersonalAiDecideRpc = Rpc.make(WS_METHODS.lanGroupPersonalAiDeci
   error: LanGroupRpcError,
 });
 
+const WsLanGroupAttachmentRpc = Rpc.make(WS_METHODS.lanGroupAttachment, {
+  payload: LanGroupAttachmentInput,
+  success: LanGroupAttachmentResult,
+  error: LanGroupRpcError,
+});
+
 const WsBoardSubscribeRpc = Rpc.make(WS_METHODS.boardSubscribe, {
   payload: BoardListInput,
   success: BoardListResult,
@@ -2804,6 +2813,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsLanGroupPersonalAiSubscribeRpc,
   WsLanGroupPersonalAiUpdateRpc,
   WsLanGroupPersonalAiDecideRpc,
+  WsLanGroupAttachmentRpc,
   WsWorkflowsSubscribeRpc,
   WsWorkflowsCountsRpc,
   WsWorkflowsGetRpc,

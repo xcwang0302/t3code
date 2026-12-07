@@ -1,11 +1,13 @@
 import type {
+  LanGroupAiRequest,
   LanGroupCommand,
   LanGroupCommandResult,
   LanGroupId,
+  LanGroupJobId,
   LanGroupListResult,
   LanGroupPersonalAiState,
 } from "@t3tools/contracts";
-import { useEffect, useState } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 
 import { createBrowserLanGroupClient } from "../shell/browserClient";
 import { createRpcLanGroupClient } from "../shell/rpcClient";
@@ -71,3 +73,46 @@ export function usePersonalAiState(): LanGroupPersonalAiState | null {
   useEffect(() => getLanGroupClient().subscribePersonalAi(setState), []);
   return state;
 }
+
+// One personal AI subscription for every card that asks, however many the chat shows.
+let sharedPersonalAi: LanGroupPersonalAiState | null = null;
+let stopSharedPersonalAi: (() => void) | null = null;
+const sharedPersonalAiListeners = new Set<() => void>();
+
+function subscribeSharedPersonalAi(listener: () => void): () => void {
+  sharedPersonalAiListeners.add(listener);
+  if (stopSharedPersonalAi === null) {
+    stopSharedPersonalAi = getLanGroupClient().subscribePersonalAi((state) => {
+      sharedPersonalAi = state;
+      for (const notify of sharedPersonalAiListeners) notify();
+    });
+  }
+  return () => {
+    sharedPersonalAiListeners.delete(listener);
+    if (sharedPersonalAiListeners.size === 0 && stopSharedPersonalAi !== null) {
+      stopSharedPersonalAi();
+      stopSharedPersonalAi = null;
+      sharedPersonalAi = null;
+    }
+  };
+}
+
+/**
+ * The request for a job that waits for my yes or no on this computer, or null: the job is not
+ * this machine's to answer, it was answered, or this is a browser page, which runs no AI.
+ */
+export function usePendingAiRequest(jobId: LanGroupJobId | null): LanGroupAiRequest | null {
+  const state = useSyncExternalStore(
+    jobId === null ? noopSubscribe : subscribeSharedPersonalAi,
+    () => (jobId === null ? null : sharedPersonalAi),
+  );
+  if (jobId === null || state === null) return null;
+  return (
+    state.requests.find(
+      (request) =>
+        request.job.id === jobId && request.status === "pending" && request.decidedAt === null,
+    ) ?? null
+  );
+}
+
+const noopSubscribe = () => () => undefined;

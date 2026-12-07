@@ -34,6 +34,8 @@ const note: LanGroupMessage = {
   mentions: [],
   replyTo: null,
   card: null,
+  attachments: [],
+  aiProjects: [],
   createdAt: "2026-12-04T01:21:00.000Z",
   updatedAt: "2026-12-04T01:21:00.000Z",
 };
@@ -144,6 +146,8 @@ describe("LanGroupView", () => {
           text: "Hi @Group AI please",
           mentions: [{ type: "group-ai" }],
           replyTo: null,
+          // The group AI's default project, as nothing else was picked.
+          aiProjects: [{ ai: { type: "group-ai" }, projectId: "project-export" }],
         },
       ]),
     );
@@ -165,6 +169,78 @@ describe("LanGroupView", () => {
       }),
     );
     await expect.element(screen.getByText("Replying to 李四")).toBeInTheDocument();
+  });
+
+  it("sends images with a message and the project picked for the AI it asks", async () => {
+    using group = fakeGroup("zhangsan");
+    await using screen = await render(<Group />);
+    await userEvent.type(textbox(), "@Gro");
+    await userEvent.keyboard("{Enter}");
+    await userEvent.type(textbox(), "look at this");
+    const picker = screen.getByRole("combobox", { name: "Project for Group AI" });
+    await expect.element(picker).toHaveTextContent("数据导出服务");
+    await picker.click();
+    await page.getByRole("option", { name: "财务报表" }).click();
+    await expect.element(picker).toHaveTextContent("财务报表");
+
+    const input = screen.container.querySelector<HTMLInputElement>('input[type="file"]')!;
+    const pixel = Uint8Array.from(
+      atob(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+      ),
+      (char) => char.charCodeAt(0),
+    );
+    await userEvent.upload(input, [
+      new File([pixel], "dot.png", { type: "image/png" }),
+      new File(["hello"], "notes.txt", { type: "text/plain" }),
+    ]);
+    await expect
+      .element(screen.getByRole("alert"))
+      .toHaveTextContent("Only PNG, JPEG, GIF and WebP images can be sent.");
+    await expect.element(screen.getByRole("img", { name: "dot.png" })).toBeVisible();
+
+    await screen.getByRole("button", { name: "Send" }).click();
+    await vi.waitFor(() => expect(group.calls("message.send")).toHaveLength(1));
+    expect(group.calls("attachment.upload")).toMatchObject([
+      { type: "attachment.upload", name: "dot.png", mimeType: "image/png" },
+    ]);
+    expect(group.calls("message.send")).toEqual([
+      {
+        type: "message.send",
+        text: "@Group AI look at this",
+        mentions: [{ type: "group-ai" }],
+        replyTo: null,
+        attachments: ["attachment-1"],
+        aiProjects: [{ ai: { type: "group-ai" }, projectId: "project-finance" }],
+      },
+    ]);
+    // The sent message shows the image, read back through the client, and the project picked.
+    const opened = screen.getByRole("button", { name: "Open image dot.png" });
+    await expect.element(opened).toBeVisible();
+    await vi.waitFor(() =>
+      expect(opened.element().querySelector("img")?.getAttribute("src")).toMatch(/^blob:/),
+    );
+    await expect.element(screen.getByText("Group AI works in 财务报表")).toBeVisible();
+    await expect.element(textbox()).toHaveValue("");
+  });
+
+  it("sends a message that is only an image", async () => {
+    using group = fakeGroup("lisi");
+    await using screen = await render(<Group />);
+    const input = screen.container.querySelector<HTMLInputElement>('input[type="file"]')!;
+    await userEvent.upload(input, new File(["x"], "only.gif", { type: "image/gif" }));
+    await screen.getByRole("button", { name: "Send" }).click();
+    await vi.waitFor(() =>
+      expect(group.calls("message.send")).toEqual([
+        {
+          type: "message.send",
+          text: "",
+          mentions: [],
+          replyTo: null,
+          attachments: ["attachment-1"],
+        },
+      ]),
+    );
   });
 
   it("opens the chat at a message a notification asks for", async () => {

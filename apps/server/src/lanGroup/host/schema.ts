@@ -1,6 +1,8 @@
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import { addMissingColumns } from "../columns.ts";
+
 // Like the board, LAN groups live outside the numbered migrations so this fork never claims an
 // upstream migration id. The host keeps groups it hosts; `lan_group_links` keeps groups joined.
 export const ensureLanGroupHostSchema = Effect.gen(function* () {
@@ -114,4 +116,11 @@ export const ensureLanGroupHostSchema = Effect.gen(function* () {
       created_at TEXT NOT NULL
     )
   `;
+  // Chat images and per-job projects came later.
+  yield* addMissingColumns("lan_group_groups", [["group_ai_projects_json", "TEXT"]]);
+  yield* addMissingColumns("lan_group_members", [["ai_projects_json", "TEXT"]]);
+  yield* addMissingColumns("lan_group_messages", [
+    ["attachments_json", "TEXT"],
+    ["ai_projects_json", "TEXT"],
+  ]);
 });

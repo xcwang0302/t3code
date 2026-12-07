@@ -1,5 +1,7 @@
 import type {
   LanGroupActor,
+  LanGroupAttachment,
+  LanGroupAttachmentId,
   LanGroupCommand,
   LanGroupCommandResult,
   LanGroupDraft,
@@ -17,6 +19,7 @@ import type {
   LanGroupTask,
   LanGroupTaskId,
   LanGroupJobId,
+  ProjectId,
 } from "@t3tools/contracts";
 
 import type { LanGroupClient } from "./LanGroupClient";
@@ -34,6 +37,11 @@ const GROUP = "group-export" as LanGroupId;
 const ZHANGSAN = "member-zhangsan" as LanGroupMemberId;
 const LISI = "member-lisi" as LanGroupMemberId;
 const XIAOWANG = "member-xiaowang" as LanGroupMemberId;
+
+const GROUP_AI_PROJECTS = [
+  { id: "project-export" as ProjectId, label: "数据导出服务" },
+  { id: "project-finance" as ProjectId, label: "财务报表" },
+];
 
 const at = (minute: number) => new Date(Date.UTC(2026, 11, 4, 1, minute)).toISOString();
 
@@ -54,7 +62,10 @@ const members: LanGroupMember[] = [
     client: "desktop",
     online: true,
     joinedAt: at(1),
-    ai: { status: "working" },
+    ai: {
+      status: "working",
+      projects: [{ id: "project-lisi-web" as ProjectId, label: "导出前端" }],
+    },
   },
   {
     id: XIAOWANG,
@@ -82,6 +93,7 @@ const task = (
   round: 0,
   returnReason: null,
   progress: null,
+  project: null,
   sourceMessageId: null,
   createdAt: at(10),
   updatedAt: at(40),
@@ -191,6 +203,7 @@ const drafts: LanGroupDraft[] = [
         assignee: { type: "member", memberId: XIAOWANG },
         waitsOn: [],
         reviews: [],
+        project: null,
       },
       {
         ref: "compare",
@@ -201,6 +214,7 @@ const drafts: LanGroupDraft[] = [
         assignee: { type: "group-ai" },
         waitsOn: ["collect"],
         reviews: [],
+        project: { id: "project-export" as ProjectId, label: "数据导出服务" },
       },
     ],
   },
@@ -219,6 +233,8 @@ const message = (
   mentions: [],
   replyTo: null,
   card: null,
+  attachments: [],
+  aiProjects: [],
   createdAt: at(seq * 4),
   updatedAt: at(seq * 4),
   ...extra,
@@ -282,7 +298,11 @@ export function createFakeLanGroupClient(): LanGroupClient {
       name: "导出改造小组",
       ownerMemberId: ZHANGSAN,
       createdAt: at(0),
-      groupAi: { projectLabel: "数据导出服务", directCommanders: [LISI] },
+      groupAi: {
+        projectLabel: "数据导出服务",
+        projects: GROUP_AI_PROJECTS,
+        directCommanders: [LISI],
+      },
     },
     me,
     members,
@@ -301,7 +321,7 @@ export function createFakeLanGroupClient(): LanGroupClient {
   let personalAi: LanGroupPersonalAiState = {
     settings: {
       enabled: true,
-      projectId: null,
+      projectIds: [],
       autoAcceptFrom: [
         { groupId: GROUP, memberId: XIAOWANG, name: "小王", groupName: "导出改造小组" },
       ],
@@ -328,8 +348,10 @@ export function createFakeLanGroupClient(): LanGroupClient {
           },
           returnReason: null,
           baseBranch: "lan/export-excel",
+          project: { id: "project-lisi-web" as ProjectId, label: "导出前端" },
           offeredAt: at(37),
         },
+        project: { id: "project-lisi-web" as ProjectId, label: "导出前端" },
         status: "pending",
         threadId: null,
         decidedAt: null,
@@ -337,6 +359,8 @@ export function createFakeLanGroupClient(): LanGroupClient {
     ],
   };
   const personalListeners = new Set<(value: LanGroupPersonalAiState) => void>();
+  // Uploaded images, kept in memory for the page's lifetime.
+  const uploads = new Map<LanGroupAttachmentId, LanGroupAttachment & { readonly base64: string }>();
 
   const listValue = (): LanGroupListResult => {
     const others = state.messages.filter(
@@ -416,6 +440,13 @@ export function createFakeLanGroupClient(): LanGroupClient {
           mentions: command.mentions,
           replyTo: command.replyTo,
           card: null,
+          attachments: (command.attachments ?? []).flatMap((id) => {
+            const upload = uploads.get(id);
+            return upload === undefined
+              ? []
+              : [{ id, name: upload.name, mimeType: upload.mimeType, bytes: upload.bytes }];
+          }),
+          aiProjects: command.aiProjects ?? [],
           createdAt: now(),
           updatedAt: now(),
         };
@@ -432,6 +463,8 @@ export function createFakeLanGroupClient(): LanGroupClient {
                 text: "收到。这是演示数据里的回复。",
                 mentions: [],
                 replyTo: next.id,
+                attachments: [],
+                aiProjects: [],
               },
             });
           }, 800);
@@ -516,6 +549,18 @@ export function createFakeLanGroupClient(): LanGroupClient {
             name: command.name ?? state.group.name,
             groupAi: {
               ...state.group.groupAi,
+              ...(command.groupAiProjectIds === undefined
+                ? {}
+                : (() => {
+                    const projects = command.groupAiProjectIds.map(
+                      (id) =>
+                        GROUP_AI_PROJECTS.find((project) => project.id === id) ?? {
+                          id,
+                          label: id,
+                        },
+                    );
+                    return { projects, projectLabel: projects[0]?.label ?? null };
+                  })()),
               directCommanders: command.directCommanders ?? state.group.groupAi.directCommanders,
             },
           },
@@ -526,6 +571,17 @@ export function createFakeLanGroupClient(): LanGroupClient {
       case "member.remove":
         emit({ type: "member.removed", memberId: command.memberId });
         return {};
+      case "attachment.upload": {
+        const id = `attachment-${uploads.size + 1}` as LanGroupAttachmentId;
+        uploads.set(id, {
+          id,
+          name: command.name,
+          mimeType: command.mimeType,
+          bytes: Math.floor((command.base64.length * 3) / 4),
+          base64: command.base64,
+        });
+        return { attachmentId: id };
+      }
       default:
         return {};
     }
@@ -567,12 +623,20 @@ export function createFakeLanGroupClient(): LanGroupClient {
                 ...request,
                 status: input.decision === "accept" ? "running" : "declined",
                 decidedAt: now(),
+                ...(input.projectId === undefined
+                  ? {}
+                  : { project: { id: input.projectId, label: input.projectId } }),
               }
             : request,
         ),
       };
       for (const listener of personalListeners) listener(personalAi);
       for (const listener of listListeners) listener(listValue());
+    },
+    readAttachment: async (_groupId, attachmentId) => {
+      const upload = uploads.get(attachmentId);
+      if (upload === undefined) throw new Error("No such image.");
+      return { name: upload.name, mimeType: upload.mimeType, base64: upload.base64 };
     },
   };
 }

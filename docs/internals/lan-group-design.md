@@ -9,7 +9,8 @@
 - 两种 AI：群 AI（群主电脑、群主账号）、某人的 AI（那人电脑、那人账号），同一套接单流程。AI 发的消息不叫醒别的 AI。
 - @群AI 拆任务 → 聊天里出任务草稿 → 群主确认后放上群看板。AI 干活在聊天里只有一张会更新的进度卡片：开工 → 开合并请求（带检查状态）→ 等验收。
 - 群看板沿用现有看板四列；卡片写交给谁、等哪个任务；验收是分给某个人的任务，在任务详情里“通过”或“退回并写原因”（原因交给干活的 AI）。
-- 个人 AI 规则在“设置 → 个人 AI”设一次，对所有群生效：绑定在哪个项目干活；谁派的活不用我同意。群设置：复制邀请链接、移出成员、群 AI 绑定项目、谁能直接指挥群 AI。
+- 个人 AI 规则在“设置 → 个人 AI”设一次，对所有群生效：开放哪些项目接活（第一个是默认）；谁派的活不用我同意。群设置：复制邀请链接、移出成员、群 AI 开放的项目（第一个是默认）、谁能直接指挥群 AI。
+- 聊天可以发图片（只给人看，不交给 AI）。@某个 AI 时，派活人从这个 AI 开放的项目里选一个；AI 的主人接单时可以改成自己电脑上的别的项目。
 - 局域网通信加密；桌面版自动信任群主证书；浏览器第一次点“继续访问”，填名字进群，只看到群页面。
 - 不做：飞书、手机端、费用、圈选多条消息建卡、确认人字段、卡片讨论串、单独的“我的今日”页、决定和纪要、验收待复核、下班时间、逐条批准命令、群 AI 上限、免打扰和 @全体、群文件夹。
 
@@ -95,7 +96,7 @@
 
 浏览器请求用 `?group=<群号>` 指明是哪个群（Cookie 路径 `/lan-group/v1`，写请求和 WebSocket 的 Origin 必须是 `https://<Host>`）；出错返回 `{ code, message }`，凭证无效或已被移出返回 401 `unauthorized`。
 
-**命令谁能发**（群主线在分发处检查，见 `host/dispatch.ts` 的权限表）：`message.send`、`read.mark` 所有成员；`draft.*`、`group.update`、`invite.renew` 只有群主；`member.remove` 群主可移出别人，成员可以移出自己（即退群），群主不能退出自己托管的群；`task.complete` 只有该任务交给的人；`review.pass/return` 只有验收任务交给的人；`ai.presence`、`job.decide`、`job.report` 只有运行该 AI 的成员（群 AI 即群主）；`attachment.upload` 只有其 AI 正有进行中任务的成员（群 AI 即群主），防止占满群主磁盘。
+**命令谁能发**（群主线在分发处检查，见 `host/dispatch.ts` 的权限表）：`message.send`、`read.mark` 所有成员；`draft.*`、`group.update`、`invite.renew` 只有群主；`member.remove` 群主可移出别人，成员可以移出自己（即退群），群主不能退出自己托管的群；`task.complete` 只有该任务交给的人；`review.pass/return` 只有验收任务交给的人；`ai.presence`、`job.decide`、`job.report` 只有运行该 AI 的成员（群 AI 即群主）；`attachment.upload` 所有成员都能传图片（png、jpeg、gif、webp），其他文件只有其 AI 正有进行中任务的成员（群 AI 即群主）能传；每个成员在一个群里累计最多 `LAN_GROUP_MEMBER_UPLOAD_MAX_BYTES`（200 MB），防止占满群主磁盘。
 
 **本机 RPC**（界面 ↔ 自己的 T3 服务端，`lanGroup.*`）：`list`（流）、`create`、`join`、`leave`、`subscribe`（流：快照 → 事件，另有 `connection` 状态）、`command`、`personalAi.subscribe`（流）、`personalAi.update`、`personalAi.decide`。
 
@@ -114,9 +115,9 @@
 ## 8. AI 接单（AI 线）
 
 1. **派活**（群主侧）：群主线每处理完一条命令都会调 `LanGroupJobs.offerReady(groupId)`。它取 `LanGroupBoard.readyAiTasks`，对每个任务的当前轮次只派一次：第一次派时在聊天里发一张进度卡片（`card: task-progress`，之后只更新任务，卡片跟着变）；群 AI 的活直接交给本机执行端；某人的 AI 的活用 `Bus.publish(job.offered, { to: 那个成员 })` 发给他的电脑。`baseBranch` 取它等的 AI 任务回报的分支。
-2. **判断规则**（执行端，收到 `job.offered` 先落库再处理）：群 AI 看群设置的“谁能直接指挥群 AI”（群主总是可以）；个人 AI 看“谁派的活不用我同意”（按 群 + 成员 记录）。退回后的新一轮，派活人算退回的验收人，每一轮（包括发进原会话的后续消息）都重新判断。不在名单里的进“设置 → 个人 AI”的接单请求，并通知；拒绝先存在本机，再在后台告诉群主（`job.decide decline` + `job.report declined`），任务回到待办并显示“已拒绝”。没有绑定项目时一直等待；真正开工前再核一次个人 AI 是否开着、规则是否仍允许。加入的群里，派活给谁、谁派的以群主说的为准。
-3. **开工**：`ThreadLaunchService.launch`，`commandId = command:lan-group-job:<jobId>`（重复派送命中同一个启动记录），项目为绑定项目，`workspaceStrategy: { type: "worktree", baseRef: baseBranch ?? 默认分支 }`，权限模式用该项目新会话的默认值。提示词写任务、完成标准、退回原因，并要求提交、推送分支、开合并请求。
-4. **回报**：只盯这一轮自己发起的运行（及其续跑）：合并请求出现或检查状态变化 → `job.report pr-opened`（链接、标题、检查状态）；一轮结束 → `awaiting-review`（最后一条回复作摘要、分支）；停止、失败、取消、回滚 → `failed`。每条回报带递增的 `seq`，先存本机再发，没送到就重发；群主只接受比上次新的回报，交给 `LanGroupBoard.applyProgress`。截图暂未上传。
+2. **判断规则**（执行端，收到 `job.offered` 先落库再处理）：群 AI 看群设置的“谁能直接指挥群 AI”（群主总是可以）；个人 AI 看“谁派的活不用我同意”（按 群 + 成员 记录）。退回后的新一轮，派活人算退回的验收人，每一轮（包括发进原会话的后续消息）都重新判断。不在名单里的进“设置 → 个人 AI”的接单请求，并通知；拒绝先存在本机，再在后台告诉群主（`job.decide decline` + `job.report declined`），任务回到待办并显示“已拒绝”。在哪个项目干活：主人接单时选的（`personalAi.decide` 带 `projectId`，须是本机项目）→ 派活人选的（仍在开放列表里才算）→ 默认项目；一个都没有时一直等待，已接单在等项目的活，主人再选一个项目就开工；真正开工前再核一次个人 AI 是否开着、规则是否仍允许。加入的群里，派活给谁、谁派的以群主说的为准。
+3. **开工**：`ThreadLaunchService.launch`，`commandId = command:lan-group-job:<jobId>`（重复派送命中同一个启动记录），项目按上一条选出，`workspaceStrategy: { type: "worktree", baseRef: baseBranch ?? 默认分支 }`，权限模式用该项目新会话的默认值。提示词写任务、完成标准、退回原因，并要求提交、推送分支、开合并请求。
+4. **回报**：只盯这一轮自己发起的运行（及其续跑）：合并请求出现或检查状态变化 → `job.report pr-opened`（链接、标题、检查状态）；一轮结束 → `awaiting-review`（最后一条回复作摘要、分支）；停止、失败、取消、回滚 → `failed`。每条回报带递增的 `seq`，先存本机再发，没送到就重发；群主只接受比上次新的回报，交给 `LanGroupBoard.applyProgress`。开工后的回报带 `project`（实际干活的项目和名字），群主据此更新任务的 `project`。AI 的截图暂未上传。
 5. **退回**：同一任务的新一轮到了，如果执行端已有它的会话，就把退回原因作为新消息发进原会话接着干，不另开会话。
 6. **AI 不叫醒 AI**：群主线只对作者是人的消息调用 `LanGroupAiChat.onHumanMessage`。
 7. **群 AI 聊天**：被 @群AI 时，用近期消息和成员表让模型返回 `{ reply, draft? }`（照 BoardBrief 的写法），回复以群 AI 身份发出；有草稿就 `createDraft` 并发草稿卡片。不需要群主同意，因为草稿本身要群主确认才开工。提示词里规则在前，聊天记录和本次请求各自用标记围起来并标明是数据、不是指令；草稿卡片在群主能确认时展开每个任务交给 AI 的详情和完成标准，群主确认前能看到全部内容。群 AI 只在内存里记最近 20 条消息，重启后清空。
@@ -189,3 +190,8 @@
 - 使用者当前把系统通知和应用内提示都关了，被 @ 时只会看到侧边栏标记。
 - 暂不做：桌面版看 AI 附的截图（附件只能从群端口取，本机界面没有路由，AI 也还没上传截图）；加入的群里“免确认名单”可选的人只限给你派过活的人；群主局域网地址变化后，已加入的成员要重新加入。
 - 跨两台真机的流程（真的把活派给另一台电脑上的 AI 开会话）只有进程内两节点的自动测试覆盖，未在真机上跑过。
+
+## 聊天图片和按活选项目（后加）
+
+- **图片**：客户端先 `attachment.upload`（每张最多 4 MB），再在 `message.send` 的 `attachments` 里带上附件号（最多 9 张，须是发送人自己传的图片）；有图片时文字可以为空。消息里存图片的名字、类型和大小，图片本身只在群主的 `lan_group_attachments`。浏览器成员从群端口 `/attachments/<id>` 取；桌面成员和群主的界面走本机 RPC `lanGroup.attachment`，群主从本机读，成员由自己的服务端经固定证书的成员连接去群主那里取，返回 base64。
+- **项目**：群 AI 开放的项目在 `group.update.groupAiProjectIds`（每个须是群主电脑上的项目；旧的 `groupAiProjectId` 等于只开放这一个），存在 `lan_group_groups.group_ai_projects_json`，旧的单项目列保留默认那个。成员 AI 开放的项目由它的电脑在 `ai.presence.projects` 里报给群主（成员连接每次连上、个人 AI 设置变化时都会重报），群主存在 `lan_group_members.ai_projects_json`，成员列表里给大家看。`message.send.aiProjects` 为消息 @ 到的每个 AI 选一个项目：没 @ 到的丢掉，不在那个 AI 开放列表里的拒绝。群 AI 回复里的草稿任务、@某人的 AI 生成的任务都带上 `project`，派活时随 `LanGroupJob.project` 发给执行端。

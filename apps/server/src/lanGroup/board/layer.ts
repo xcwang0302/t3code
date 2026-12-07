@@ -3,6 +3,7 @@ import {
   LanGroupDraftId,
   LanGroupError,
   type LanGroupEvent,
+  LanGroupProjectRef,
   type LanGroupId,
   LanGroupTask,
   LanGroupTaskId,
@@ -56,6 +57,7 @@ const TaskRow = Schema.Struct({
   round_no: LanGroupTask.fields.round,
   return_reason: LanGroupTask.fields.returnReason,
   progress: Schema.NullOr(Schema.fromJsonString(LanGroupTaskProgress)),
+  project: Schema.NullOr(Schema.fromJsonString(LanGroupProjectRef)),
   source_message_id: LanGroupTask.fields.sourceMessageId,
   created_at: LanGroupTask.fields.createdAt,
   updated_at: LanGroupTask.fields.updatedAt,
@@ -95,6 +97,7 @@ const toTask = (row: typeof TaskRow.Type): LanGroupTask => ({
   round: row.round_no,
   returnReason: row.return_reason,
   progress: row.progress,
+  project: row.project,
   sourceMessageId: row.source_message_id,
   createdAt: row.created_at,
   updatedAt: row.updated_at,
@@ -118,6 +121,7 @@ const toTaskRow = (task: LanGroupTask): typeof TaskRow.Type => ({
   round_no: task.round,
   return_reason: task.returnReason,
   progress: task.progress,
+  project: task.project,
   source_message_id: task.sourceMessageId,
   created_at: task.createdAt,
   updated_at: task.updatedAt,
@@ -203,7 +207,7 @@ const make = Effect.gen(function* () {
           UPDATE lan_group_tasks
           SET column_key = ${row.column_key}, round_no = ${row.round_no},
             return_reason = ${row.return_reason}, progress = ${row.progress},
-            updated_at = ${row.updated_at}, completed_at = ${row.completed_at}
+            project = ${row.project}, updated_at = ${row.updated_at}, completed_at = ${row.completed_at}
           WHERE task_id = ${row.task_id}
         `,
       ),
@@ -326,6 +330,7 @@ const make = Effect.gen(function* () {
           round: 0,
           returnReason: null,
           progress: null,
+          project: entry.assignee.type === "member" ? null : entry.project,
           sourceMessageId: draft.sourceMessageId,
           createdAt: now,
           updatedAt: now,
@@ -541,6 +546,7 @@ const make = Effect.gen(function* () {
               round: 0,
               returnReason: null,
               progress: null,
+              project: input.assignee.type === "member" ? null : (input.project ?? null),
               sourceMessageId: input.sourceMessageId,
               createdAt: now,
               updatedAt: now,
@@ -568,35 +574,40 @@ const make = Effect.gen(function* () {
       return readyAiTasks(yield* storage(readTasks(groupId)));
     }),
 
-    applyProgress: Effect.fn("LanGroupBoard.applyProgress")(function* (groupId, taskId, progress) {
-      const after = yield* commit(groupId, (tasks, now) =>
-        Effect.gen(function* () {
-          const task = yield* requireTask(tasks, taskId);
-          if (!isAiWork(task)) {
-            return yield* boardError("invalid", "Only an AI's task takes progress reports.");
-          }
-          // A report from a round that was sent back is about work that no longer counts.
-          if (progress.round !== task.round) return { tasks: [] };
-          if (task.column === "review" || task.column === "done") {
-            const merged = mergeLateProgress(task.progress, progress);
-            return { tasks: [{ ...task, progress: merged, updatedAt: now }] };
-          }
-          const column = columnForStage(progress.stage, isUnderReview(task.id, tasks));
-          return {
-            tasks: [
-              {
-                ...task,
-                column,
-                progress,
-                completedAt: column === "done" ? now : null,
-                updatedAt: now,
-              },
-            ],
-          };
-        }),
-      );
-      return after.get(taskId) as LanGroupTask;
-    }),
+    applyProgress: Effect.fn("LanGroupBoard.applyProgress")(
+      function* (groupId, taskId, progress, project) {
+        const after = yield* commit(groupId, (tasks, now) =>
+          Effect.gen(function* () {
+            const task = yield* requireTask(tasks, taskId);
+            if (!isAiWork(task)) {
+              return yield* boardError("invalid", "Only an AI's task takes progress reports.");
+            }
+            // A report from a round that was sent back is about work that no longer counts.
+            if (progress.round !== task.round) return { tasks: [] };
+            // The AI's machine says which project the round works in, its owner's word.
+            const worksIn = project === undefined ? {} : { project };
+            if (task.column === "review" || task.column === "done") {
+              const merged = mergeLateProgress(task.progress, progress);
+              return { tasks: [{ ...task, ...worksIn, progress: merged, updatedAt: now }] };
+            }
+            const column = columnForStage(progress.stage, isUnderReview(task.id, tasks));
+            return {
+              tasks: [
+                {
+                  ...task,
+                  ...worksIn,
+                  column,
+                  progress,
+                  completedAt: column === "done" ? now : null,
+                  updatedAt: now,
+                },
+              ],
+            };
+          }),
+        );
+        return after.get(taskId) as LanGroupTask;
+      },
+    ),
   });
 });
 

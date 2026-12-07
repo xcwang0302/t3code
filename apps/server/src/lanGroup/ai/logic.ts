@@ -418,6 +418,8 @@ export function normalizeDraft(
       assignee: task.assignee,
       waitsOn,
       reviews,
+      // The chat sets what the message picked for each AI.
+      project: null,
     } satisfies LanGroupDraftTask;
   });
   // Kahn's order, keeping the model's order among tasks that are free; a cycle loses its back edges.

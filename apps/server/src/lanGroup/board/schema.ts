@@ -1,6 +1,8 @@
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import { addMissingColumns } from "../columns.ts";
+
 // The group board lives in the shared SQLite outside the numbered migrations, like the personal
 // board. Lists and objects are JSON columns; a group's tasks keep their insertion order.
 export const ensureLanGroupBoardSchema = Effect.gen(function* () {
@@ -50,4 +52,6 @@ export const ensureLanGroupBoardSchema = Effect.gen(function* () {
     CREATE INDEX IF NOT EXISTS idx_lan_group_drafts_group
     ON lan_group_drafts (group_id, created_at)
   `;
+  // The project an AI task works in, picked by its sender or changed by the AI's owner.
+  yield* addMissingColumns("lan_group_tasks", [["project", "TEXT"]]);
 });

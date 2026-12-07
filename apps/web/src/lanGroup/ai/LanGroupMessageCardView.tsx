@@ -9,6 +9,7 @@ import type {
   LanGroupTask,
   LanGroupTaskId,
 } from "@t3tools/contracts";
+import { lanGroupJobId } from "@t3tools/contracts";
 import { T, useGT, Var } from "gt-react";
 import {
   BotIcon,
@@ -26,8 +27,10 @@ import { Badge } from "../../components/ui/badge";
 import { Button } from "../../components/ui/button";
 import { toastManager } from "../../components/ui/toast";
 import { cn } from "../../lib/utils";
-import { sendLanGroupCommand } from "../client/hooks";
+import { sendLanGroupCommand, usePendingAiRequest } from "../client/hooks";
+import { ProjectTag } from "../shell/projectBits";
 import type { LanGroupMessageCardViewProps } from "../slots";
+import { RequestDecision } from "./RequestDecision";
 import {
   assigneeName,
   canDecideDraft,
@@ -167,9 +170,8 @@ function DraftCard({
             : gt("Could not discard the draft"),
         description: error instanceof Error ? error.message : undefined,
       });
-    } finally {
-      setSending(null);
     }
+    setSending(null);
   };
   const badge =
     draft.status === "pending" ? (
@@ -208,6 +210,7 @@ function DraftCard({
                   {gt("after {steps}", { steps: row.after.join(", ") })}
                 </span>
               ) : null}
+              {row.task.project === null ? null : <ProjectTag label={row.task.project.label} />}
             </span>
             <AssigneeLabel assignee={row.task.assignee} members={snapshot.members} />
             {detailsShown ? <DraftTaskDetails task={row.task} /> : null}
@@ -317,6 +320,9 @@ function ProgressCard({
   };
   const runner =
     task.assignee.type === "member-ai" ? memberName(members, task.assignee.memberId) : null;
+  // When this computer runs the AI, the person answers here rather than only in settings.
+  // Whether one waits is this computer's word; the card's status may lag behind it.
+  const pending = usePendingAiRequest(lanGroupJobId(task.id, task.round));
   const note =
     card.status === "waiting-approval"
       ? runner === null
@@ -335,7 +341,10 @@ function ProgressCard({
     >
       <div className="flex min-w-0 flex-col gap-1">
         <h3 className="text-base font-semibold text-foreground">{task.title}</h3>
-        <AssigneeLabel assignee={task.assignee} members={members} />
+        <span className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
+          <AssigneeLabel assignee={task.assignee} members={members} />
+          {task.project === null ? null : <ProjectTag label={task.project.label} />}
+        </span>
       </div>
       {card.status === "declined" || card.status === "failed" ? null : (
         <ol className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
@@ -395,7 +404,14 @@ function ProgressCard({
           ) : null}
         </div>
       ) : null}
-      {note ? <p className="text-sm whitespace-pre-wrap text-muted-foreground">{note}</p> : null}
+      {pending !== null ? (
+        <RequestDecision
+          request={pending}
+          note={gt("{name} asked your AI for this.", { name: pending.job.requestedBy.name })}
+        />
+      ) : note ? (
+        <p className="text-sm whitespace-pre-wrap text-muted-foreground">{note}</p>
+      ) : null}
       <div className="flex justify-end">
         <Button size="sm" variant="outline" onClick={() => onOpenTask(task.id)}>
           <T>View</T>

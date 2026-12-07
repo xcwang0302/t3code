@@ -1,8 +1,12 @@
 import type {
+  LanGroupAiRef,
+  LanGroupAssignee,
   LanGroupId,
+  LanGroupInfo,
   LanGroupMember,
   LanGroupMemberId,
   LanGroupMessage,
+  LanGroupProjectRef,
 } from "@t3tools/contracts";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -17,6 +21,30 @@ import { LanGroupAiBackground } from "./background.ts";
 import { chatPrompt, parseChatAnswer, taskFromMention } from "./logic.ts";
 
 const GENERATE_TIMEOUT = Duration.seconds(90);
+
+/**
+ * The project the message picked for an AI, with the name its owner gave the group, or null for
+ * the AI's default. The host checked the pick against that AI's projects when the message came.
+ */
+function pickedProject(
+  message: LanGroupMessage,
+  assignee: LanGroupAssignee | LanGroupAiRef,
+  group: LanGroupInfo,
+  members: ReadonlyArray<LanGroupMember>,
+): LanGroupProjectRef | null {
+  if (assignee.type === "member") return null;
+  const pick = message.aiProjects.find((entry) =>
+    entry.ai.type === "group-ai"
+      ? assignee.type === "group-ai"
+      : assignee.type === "member-ai" && entry.ai.memberId === assignee.memberId,
+  );
+  if (pick === undefined) return null;
+  const opened =
+    assignee.type === "group-ai"
+      ? group.groupAi.projects
+      : (members.find((member) => member.id === assignee.memberId)?.ai?.projects ?? []);
+  return opened.find((project) => project.id === pick.projectId) ?? null;
+}
 /** What the group AI remembers of each chat; the host keeps the messages themselves. */
 const REMEMBERED = 20;
 
@@ -82,7 +110,10 @@ export const makeChat = Effect.gen(function* () {
         title: draft.title,
         requestedBy: authorId,
         sourceMessageId: message.id,
-        tasks: draft.tasks,
+        tasks: draft.tasks.map((entry) => ({
+          ...entry,
+          project: pickedProject(message, entry.assignee, group, members),
+        })),
       });
       remember(
         groupId,
@@ -109,14 +140,17 @@ export const makeChat = Effect.gen(function* () {
     aiMemberIds: ReadonlyArray<LanGroupMemberId>,
   ) {
     const { title, details } = taskFromMention(message.text, members);
+    const group = yield* bus.getGroup(groupId);
     for (const memberId of aiMemberIds) {
+      const assignee = { type: "member-ai", memberId } as const;
       yield* board.createTask(groupId, {
         title,
         details,
         acceptanceCriteria: [],
-        assignee: { type: "member-ai", memberId },
+        assignee,
         requestedBy: authorId,
         sourceMessageId: message.id,
+        project: pickedProject(message, assignee, group, members),
       });
     }
     // The host offered ready tasks after this message's command, before these existed.

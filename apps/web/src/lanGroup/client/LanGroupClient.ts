@@ -1,4 +1,6 @@
 import type {
+  LanGroupAttachmentId,
+  LanGroupAttachmentResult,
   LanGroupCommand,
   LanGroupCommandResult,
   LanGroupCreateInput,
@@ -42,6 +44,14 @@ export interface LanGroupClient {
   ): Unsubscribe;
   updatePersonalAi(settings: LanGroupPersonalAiSettings): Promise<LanGroupPersonalAiState>;
   decidePersonalAi(input: LanGroupPersonalAiDecideInput): Promise<void>;
+  /**
+   * An image of the group, for clients that cannot load it from the group port by address. The
+   * browser page has none: its images load from the group port.
+   */
+  readAttachment?(
+    groupId: LanGroupId,
+    attachmentId: LanGroupAttachmentId,
+  ): Promise<LanGroupAttachmentResult>;
 }
 
 /** An id for one command; the host answers a repeated id with the first result. */

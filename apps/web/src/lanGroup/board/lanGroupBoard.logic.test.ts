@@ -55,6 +55,7 @@ const task = (
   round: 0,
   returnReason: null,
   progress: null,
+  project: null,
   sourceMessageId: null,
   createdAt: "2026-12-04T01:10:00.000Z",
   updatedAt: "2026-12-04T01:40:00.000Z",

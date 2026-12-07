@@ -19,6 +19,8 @@ const message = (seq: number, author: LanGroupMemberId, mentionsMe = false): Lan
   mentions: mentionsMe ? [{ type: "member", memberId: me }] : [],
   replyTo: null,
   card: null,
+  attachments: [],
+  aiProjects: [],
   createdAt: "2026-12-04T00:00:00.000Z",
   updatedAt: "2026-12-04T00:00:00.000Z",
 });
