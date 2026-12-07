@@ -45,6 +45,7 @@ vi.mock("@tanstack/react-router", () => ({
 vi.mock("../state/session", () => ({
   readEnvironmentScope: (environmentId: string, scope: string) =>
     scope === AuthOrchestrationOperateScope && state.granted.has(environmentId),
+  readEnvironmentScopeDenied: (environmentId: string) => !state.granted.has(environmentId),
 }));
 vi.mock("../state/entities", () => ({
   readEnvironmentServerConfigLoaded: () => true,
@@ -103,6 +104,16 @@ vi.mock("../components/Sidebar.snooze", () => ({
     { id: "hour", label: "In 1 hour", whenLabel: "3 PM", snoozedUntil: "2099-01-01T00:00:00Z" },
   ],
   snoozeWakeDescription: () => "later",
+}));
+vi.mock("./threadFolderMenu", () => ({
+  buildMoveToFolderMenuItem: () => null,
+  isThreadFolderMenuId: () => false,
+  runThreadFolderMenuAction: vi.fn(),
+}));
+vi.mock("./boardMenu", () => ({
+  buildBoardMenuItem: () => null,
+  isBoardMenuId: () => false,
+  runBoardMenuAction: vi.fn(),
 }));
 vi.mock("./useCopyToClipboard", () => ({
   useCopyToClipboard: () => ({ copyToClipboard: () => recordEffect("copy") }),

@@ -1,3 +1,13 @@
+import {
+  layoutThreadFolders,
+  resolveThreadFolderBlockPlacement,
+  threadFolderBlockThreads,
+  type EnvironmentThreadFolder,
+  type ThreadFolderBlock,
+  type ThreadFolderPlacement,
+} from "@t3tools/client-runtime/state/thread-folders";
+import { sortActiveThreadsByOrderKey } from "@t3tools/client-runtime/state/thread-sort";
+import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import type { EnvironmentServerConfig } from "@t3tools/client-runtime/connection";
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
 import { resolveThreadWorkingStartedAt } from "@t3tools/client-runtime/state/models";
@@ -55,6 +65,217 @@ import { isModelPickerOpen, subscribeToModelPickerVisibility } from "../modelPic
 import { shortcutModifierStore } from "../shortcutModifierState";
 import { selectThreadTerminalUiState, useTerminalUiStateStore } from "../terminalUiStateStore";
 import { selectActiveRightPanel, useRightPanelStore } from "../rightPanelStore";
+
+export type SidebarFolderSection = "pinned" | "active" | "snoozed" | "settled";
+
+function earliestSnoozeWake(threads: readonly EnvironmentThreadShell[]): string | null {
+  let earliest: string | null = null;
+  for (const thread of threads) {
+    const wake = thread.snoozedUntil ?? null;
+    if (wake !== null && (earliest === null || Date.parse(wake) < Date.parse(earliest))) {
+      earliest = wake;
+    }
+  }
+  return earliest;
+}
+
+/**
+ * Folders own every member. An all-snoozed or all-settled folder moves to that shelf; any other,
+ * a working one too, stays on top with snoozed and settled members in a footer.
+ * A collapsed folder hides every member; a closed shelf still shows the open thread.
+ */
+export function foldSidebarThreadFolders<T extends EnvironmentThreadShell>(input: {
+  readonly pinnedThreads: readonly T[];
+  readonly activeThreads: readonly T[];
+  readonly workingThreads: readonly T[];
+  readonly snoozedThreads: readonly T[];
+  readonly settledThreads: readonly T[];
+  readonly folders: readonly EnvironmentThreadFolder[];
+  readonly collapsedKeys: ReadonlySet<string>;
+  /** Open folders whose parked footer is expanded. */
+  readonly parkedOpenKeys: ReadonlySet<string>;
+  readonly routeThreadKey: string | null;
+  /** A closed shelf folds its folders away, like a collapsed folder. */
+  readonly shelfExpanded: {
+    readonly snoozed: boolean;
+    readonly settled: boolean;
+  };
+}) {
+  const ordered: Array<{ readonly thread: T; readonly section: SidebarFolderSection }> = [
+    ...input.pinnedThreads.map((thread) => ({ thread, section: "pinned" as const })),
+    ...sortActiveThreadsByOrderKey([...input.workingThreads, ...input.activeThreads]).map(
+      (thread) => ({ thread, section: "active" as const }),
+    ),
+    ...input.snoozedThreads.map((thread) => ({ thread, section: "snoozed" as const })),
+    ...input.settledThreads.map((thread) => ({ thread, section: "settled" as const })),
+  ];
+  const layout = layoutThreadFolders({
+    threads: ordered.map(({ thread }) => thread),
+    folders: input.folders,
+  });
+  const unfiled = new Set(layout.unfiled);
+  const sectionOf = new Map(ordered.map(({ thread, section }) => [thread, section]));
+  const isRoute = (thread: T) => `${thread.environmentId}:${thread.id}` === input.routeThreadKey;
+  const isParked = (row: { readonly section: SidebarFolderSection }) =>
+    row.section === "snoozed" || row.section === "settled";
+  // A subfolder shows inside its parent, on the parent's shelf, and folds away with it.
+  const foldBlock = (
+    block: ThreadFolderBlock<T>,
+    placement: ThreadFolderPlacement,
+    parent: { readonly key: string; readonly folderCollapsed: boolean } | null,
+  ) => {
+    const own = block.threads.map((thread) => ({ thread, section: sectionOf.get(thread)! }));
+    // A parent's header speaks for its subfolders too.
+    const all = threadFolderBlockThreads(block).map((thread) => ({
+      thread,
+      section: sectionOf.get(thread)!,
+    }));
+    const parked = own.filter(isParked);
+    // Only an open folder folds its parked members; on a shelf they are the whole folder.
+    const parkedFolded =
+      placement === "open" && parked.length > 0 && !input.parkedOpenKeys.has(block.key);
+    const rows = parkedFolded ? own.filter((row) => !parked.includes(row)) : own;
+    // Settled folders start collapsed, so a stored key flips each folder from its default.
+    const settled = placement === "settled";
+    const folderCollapsed =
+      parent?.folderCollapsed === true || input.collapsedKeys.has(block.key) !== settled;
+    const collapsed = folderCollapsed || (placement !== "open" && !input.shelfExpanded[placement]);
+    // Fork: a folder the user closed hides every member; only a closed shelf keeps the open
+    // thread in view.
+    const keptRows = folderCollapsed ? [] : own.filter((row) => isRoute(row.thread));
+    const hidden = collapsed ? all.filter((row) => !keptRows.includes(row)) : [];
+    const snoozed = all.filter((row) => row.section === "snoozed").map((row) => row.thread);
+    const ownSnoozed = parked.filter((row) => row.section === "snoozed").map((row) => row.thread);
+    return {
+      folder: block.folder,
+      key: block.key,
+      /** The threads filed in this folder itself. */
+      threads: block.threads,
+      /** Every thread the header counts: a parent's own and its subfolders'. */
+      groupThreads: all.map((row) => row.thread),
+      parentKey: parent?.key ?? null,
+      subfolderCount: block.children.length,
+      placement,
+      folderCollapsed,
+      collapsed,
+      settled,
+      // Every member settled, wherever the folder shows (a pinned one stays on top).
+      allSettled: all.length > 0 && all.every((row) => row.section === "settled"),
+      rows: collapsed ? keptRows : rows,
+      hiddenThreads: hidden.map((row) => row.thread),
+      // The header tally counts live members only; parked ones never light it.
+      liveThreads: all.filter((row) => !isParked(row)).map((row) => row.thread),
+      parked:
+        collapsed || placement !== "open" || parked.length === 0
+          ? null
+          : {
+              expanded: !parkedFolded,
+              snoozedCount: ownSnoozed.length,
+              settledCount: parked.length - ownSnoozed.length,
+              nextWakeAt: earliestSnoozeWake(ownSnoozed),
+            },
+      snoozedCount: snoozed.length,
+      nextWakeAt: placement === "snoozed" ? earliestSnoozeWake(snoozed) : null,
+    };
+  };
+  return {
+    pinnedThreads: input.pinnedThreads.filter((thread) => unfiled.has(thread)),
+    activeThreads: input.activeThreads.filter((thread) => unfiled.has(thread)),
+    workingThreads: input.workingThreads.filter((thread) => unfiled.has(thread)),
+    snoozedThreads: input.snoozedThreads.filter((thread) => unfiled.has(thread)),
+    settledThreads: input.settledThreads.filter((thread) => unfiled.has(thread)),
+    // Each parent then its subfolders. Every folder is listed, so counts add up even when a
+    // closed parent hides its subfolders; `shown` says which headers render.
+    blocks: layout.blocks.flatMap((block) => {
+      const placement = resolveThreadFolderBlockPlacement(block, (thread) =>
+        sectionOf.get(thread)!,
+      );
+      const parent = foldBlock(block, placement, null);
+      const children = block.children.map((child) => foldBlock(child, placement, parent));
+      // A shelf folder folds away with its shelf, except the one holding the open thread.
+      const onScreen = placement === "open" || input.shelfExpanded[placement];
+      const parentShown =
+        onScreen || parent.rows.length > 0 || children.some((child) => child.rows.length > 0);
+      return [
+        { ...parent, shown: parentShown },
+        ...children.map((child) => ({
+          ...child,
+          shown: parentShown && !parent.folderCollapsed && (onScreen || child.rows.length > 0),
+        })),
+      ];
+    }),
+  };
+}
+
+/**
+ * Fork: a member dragged inside its own folder moves among the members it sorts with (pinned or
+ * active) through the order keys the main list uses. Null when the drop would not move it.
+ */
+export function planThreadFolderMemberMove(input: {
+  readonly groupKeys: readonly string[];
+  readonly movedKey: string;
+  /** The landing slot among `groupKeys` as shown, the moved row still counted. */
+  readonly index: number;
+  readonly keysById: ReadonlyMap<string, string | null | undefined>;
+  readonly writable: ReadonlySet<string>;
+}) {
+  const { groupKeys, movedKey, index } = input;
+  const from = groupKeys.indexOf(movedKey);
+  const to = index > from ? index - 1 : index;
+  if (from === -1 || to === from) return null;
+  const order = groupKeys.filter((key) => key !== movedKey);
+  order.splice(to, 0, movedKey);
+  const assignments = planPinnedReorder({
+    orderedIds: order,
+    keysById: input.keysById,
+    movedId: movedKey,
+  });
+  if (assignments.length === 0 || assignments.some(({ id }) => !input.writable.has(id))) {
+    return null;
+  }
+  return {
+    assignments,
+    mark:
+      index < groupKeys.length
+        ? { key: groupKeys[index]!, side: "before" as const }
+        : { key: groupKeys.at(-1)!, side: "after" as const },
+  };
+}
+
+/**
+ * The folders a folder can move among (siblings in the same section with the same pin state, in
+ * screen order) and the stored order the server's `beforeFolderId` is relative to.
+ */
+export function resolveThreadFolderSection(
+  folder: EnvironmentThreadFolder,
+  blocks: ReadonlyArray<{
+    readonly folder: EnvironmentThreadFolder;
+    readonly placement: string;
+    readonly parentKey: string | null;
+  }>,
+  stored: ReadonlyArray<EnvironmentThreadFolder>,
+) {
+  const inEnvironment = blocks.filter(
+    (block) => block.folder.environmentId === folder.environmentId,
+  );
+  const own = inEnvironment.find((block) => block.folder.id === folder.id);
+  const placement = own?.placement ?? "open";
+  const parentKey = own?.parentKey ?? null;
+  const pinned = folder.pinnedAt != null;
+  return {
+    order: stored
+      .filter((candidate) => candidate.environmentId === folder.environmentId)
+      .map((candidate) => candidate.id),
+    shown: inEnvironment
+      .filter(
+        (block) =>
+          block.placement === placement &&
+          block.parentKey === parentKey &&
+          (block.folder.pinnedAt != null) === pinned,
+      )
+      .map((block) => block.folder),
+  };
+}
 
 export function shouldNavigateAfterThreadPark(input: {
   readonly threadKey: string;
@@ -166,11 +387,18 @@ export function useSnoozeWakeClock(
   return clockMs;
 }
 
-// Live status that says the cwd is not a repository means the checkout was removed.
+// Live status that says the cwd is not a repository means the checkout was removed. A worktree
+// thread of a project with tracked folders may sit in a plain task folder, which never is one.
 export function withoutRemovedCheckout<
   T extends { readonly branch: string | null; readonly worktreePath: string | null },
->(thread: T, gitStatus: { readonly isRepo?: boolean | undefined } | null): T {
-  return gitStatus?.isRepo === false ? { ...thread, branch: null, worktreePath: null } : thread;
+>(
+  thread: T,
+  gitStatus: { readonly isRepo?: boolean | undefined } | null,
+  project: { readonly trackedFolders?: ReadonlyArray<unknown> | undefined } | null,
+): T {
+  if (gitStatus?.isRepo !== false) return thread;
+  if (thread.worktreePath !== null && (project?.trackedFolders?.length ?? 0) > 0) return thread;
+  return { ...thread, branch: null, worktreePath: null };
 }
 
 export function useRetainedValue<T>(key: string | null, value: T | null): T | null {
@@ -207,6 +435,7 @@ export function resolveSidebarThreadSection(input: {
 const SIDEBAR_MARKER_PREFIX = "sidebar-marker-";
 
 export type SidebarListMarker =
+  | "thread-folder"
   | "pinned-header"
   | "active-placeholder"
   | "settled-placeholder"
@@ -221,10 +450,10 @@ export function sidebarMarkerId(marker: SidebarListMarker): string {
 
 export type SidebarListItem =
   | { readonly kind: "thread"; readonly key: string; readonly section: SidebarSection }
-  | { readonly kind: "marker"; readonly marker: SidebarListMarker };
+  | { readonly kind: "marker"; readonly marker: SidebarListMarker; readonly folderKey?: string };
 
 export function sidebarListItemId(item: SidebarListItem): string {
-  return item.kind === "thread" ? item.key : sidebarMarkerId(item.marker);
+  return item.kind === "thread" ? item.key : (item.folderKey ?? sidebarMarkerId(item.marker));
 }
 
 function sectionAtSidebarSlot(items: readonly SidebarListItem[], index: number): SidebarSection {
@@ -814,6 +1043,35 @@ export function shouldCreateNewThreadInCurrentProject(
   return shiftKey || openProjectGroupCount === 1 || projectGroupCount === 0;
 }
 
+/**
+ * A sidebar filtered to one project already says where the next thread belongs,
+ * so New skips the picker there. A project grouped across environments keeps the
+ * viewed thread's environment when that thread belongs to the group.
+ */
+export function resolveScopedNewThreadProjectRef<
+  TRef extends { readonly environmentId: string; readonly projectId: string },
+>(input: {
+  shiftKey: boolean;
+  scopedProjectGroups: readonly {
+    readonly environmentId: string;
+    readonly id: string;
+    readonly memberProjectRefs: readonly TRef[];
+  }[];
+  viewed: { readonly environmentId: string; readonly projectId: string } | null | undefined;
+}): TRef | null {
+  const [group, ...otherGroups] = input.scopedProjectGroups;
+  if (input.shiftKey || !group || otherGroups.length > 0) return null;
+  const memberAt = (environmentId: string, projectId: string) =>
+    group.memberProjectRefs.find(
+      (ref) => ref.environmentId === environmentId && ref.projectId === projectId,
+    );
+  return (
+    (input.viewed && memberAt(input.viewed.environmentId, input.viewed.projectId)) ??
+    memberAt(group.environmentId, group.id) ??
+    null
+  );
+}
+
 export function orderItemsByPreferredIds<TItem, TId>(input: {
   items: readonly TItem[];
   preferredIds: readonly TId[];
@@ -1015,6 +1273,43 @@ export function resolveSidebarFolderDot(
   return null;
 }
 
+export type SidebarFolderTallyStatus = "attention" | "failed" | "unread" | "working" | "waiting";
+
+const FOLDER_TALLY_ORDER: readonly SidebarFolderTallyStatus[] = [
+  "attention",
+  "failed",
+  "unread",
+  "working",
+  "waiting",
+];
+
+/** A thread folder's header tally: one count per status its live members show, most urgent first. */
+export function resolveSidebarFolderTally(
+  threads: ReadonlyArray<ThreadStatusInput & SidebarThreadStatusInput>,
+): ReadonlyArray<{ readonly status: SidebarFolderTallyStatus; readonly count: number }> {
+  const counts = new Map<SidebarFolderTallyStatus, number>();
+  for (const thread of threads) {
+    const status = resolveSidebarRowStatus(thread);
+    const tally: SidebarFolderTallyStatus | null =
+      status === "input" || status === "approval" || status === "request" || status === "limited"
+        ? "attention"
+        : status === "failed"
+          ? "failed"
+          : status === "ready"
+            ? hasUnseenCompletion(thread)
+              ? "unread"
+              : null
+            : status === "working" || status === "preparing"
+              ? "working"
+              : "waiting";
+    if (tally !== null) counts.set(tally, (counts.get(tally) ?? 0) + 1);
+  }
+  return FOLDER_TALLY_ORDER.flatMap((status) => {
+    const count = counts.get(status);
+    return count === undefined ? [] : [{ status, count }];
+  }).slice(0, 3);
+}
+
 /**
  * Keys the old per-project sidebar saved folder open state under, most
  * specific first, for `resolveProjectExpanded`. Boring folders read and write
@@ -1147,6 +1442,8 @@ export function pullRequestMatchesSearchQuery(
   return normalizedQuery.split(" ").every((token) => haystack.includes(token));
 }
 
+export const ADD_PROJECT_SCOPE_ITEM_VALUE = "add-project";
+
 export function filterSidebarProjectScopeItems<TItem extends { readonly value: string }>(input: {
   items: readonly TItem[];
   query: string;
@@ -1154,7 +1451,12 @@ export function filterSidebarProjectScopeItems<TItem extends { readonly value: s
 }): readonly TItem[] {
   const query = input.query.trim();
   if (query.length === 0) return input.items;
-  return input.items.filter((item) => item.value !== "all" && input.matches(item, query));
+  return input.items.filter(
+    (item) =>
+      item.value !== "all" &&
+      item.value !== ADD_PROJECT_SCOPE_ITEM_VALUE &&
+      input.matches(item, query),
+  );
 }
 
 interface SidebarProjectScopeMenuState {

@@ -1,3 +1,4 @@
+import { resolveFolderReorder } from "@t3tools/client-runtime/state/thread-folders";
 import { presentThreadShell } from "@t3tools/client-runtime/state/models";
 import { threadKey } from "@t3tools/client-runtime/state/entities";
 import { isThreadWorking as isSidebarThreadWorking } from "@t3tools/client-runtime/state/thread-inbox";
@@ -7,7 +8,12 @@ import { describe, expect, it } from "vite-plus/test";
 import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/reactivity";
 import {
+  foldSidebarThreadFolders,
+  resolveThreadFolderSection,
+  ADD_PROJECT_SCOPE_ITEM_VALUE,
+  filterSidebarProjectScopeItems,
   shouldCreateNewThreadInCurrentProject,
+  resolveScopedNewThreadProjectRef,
   deleteSelectedThreadEntries,
   getFallbackThreadIdAfterDelete,
   hasUnseenCompletion,
@@ -24,6 +30,7 @@ import {
   sortInboxThreadsByReturn,
   resolveSidebarDropTarget,
   planSidebarThreadDrop,
+  planThreadFolderMemberMove,
   resolveSidebarReorderableThreadKeys,
   sortPinnedThreadsForSidebar,
   sortScopedProjectsForSidebar,
@@ -35,16 +42,26 @@ import {
   resolveSidebarDropVerb,
   groupSidebarThreadsByProject,
   resolveSidebarFolderDot,
+  resolveSidebarFolderTally,
   sidebarFolderExpansionKeys,
+  withoutRemovedCheckout,
 } from "./Sidebar.logic";
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
 import {
+  activeThreadSortKey,
   sortActiveThreadsByOrderKey,
   sortPinnedThreadsByOrderKey,
 } from "@t3tools/client-runtime/state/thread-sort";
 import { resolveProjectExpanded } from "../uiStateStore";
 import { threadSearchMatchKey } from "@t3tools/client-runtime/state/thread-search";
-import { EnvironmentId, ProjectId, ProviderInstanceId, RunId, ThreadId } from "@t3tools/contracts";
+import {
+  EnvironmentId,
+  ProjectId,
+  ProviderInstanceId,
+  RunId,
+  ThreadId,
+  ThreadFolderId,
+} from "@t3tools/contracts";
 
 import {
   DEFAULT_INTERACTION_MODE,
@@ -152,6 +169,48 @@ function makeLatestRun(overrides?: {
       overrides?.completedAt !== undefined ? overrides.completedAt : "2026-03-09T10:05:00.000Z",
   };
 }
+
+describe("withoutRemovedCheckout", () => {
+  const worktree = { branch: "t3/task", worktreePath: "/worktrees/task" };
+  const local = { branch: "main", worktreePath: null };
+  const removed = { branch: null, worktreePath: null };
+  const tracking = { trackedFolders: [{ path: "/work/wrapper/api" }] };
+
+  it.each([
+    {
+      why: "status still loading",
+      thread: worktree,
+      isRepo: undefined,
+      project: null,
+      to: worktree,
+    },
+    { why: "a live checkout", thread: worktree, isRepo: true, project: null, to: worktree },
+    { why: "a removed worktree", thread: worktree, isRepo: false, project: null, to: removed },
+    {
+      why: "a removed worktree of a project tracking nothing",
+      thread: worktree,
+      isRepo: false,
+      project: { trackedFolders: [] },
+      to: removed,
+    },
+    {
+      why: "a plain task folder of a project with tracked folders",
+      thread: worktree,
+      isRepo: false,
+      project: tracking,
+      to: worktree,
+    },
+    {
+      why: "a local thread whose project folder is not a repository",
+      thread: local,
+      isRepo: false,
+      project: tracking,
+      to: removed,
+    },
+  ])("$why", ({ thread, isRepo, project, to }) => {
+    expect(withoutRemovedCheckout(thread, { isRepo }, project)).toEqual(to);
+  });
+});
 
 describe("orderItemsByPreferredIds", () => {
   it("resolves legacy preference aliases without materializing project state", () => {
@@ -1289,7 +1348,12 @@ describe("Working shelf (beta)", () => {
             : sortPinnedThreadsByOrderKey(rows);
         const originalOrder = sort(input.rows).map(keyOf);
         const targetOrder = input.order.map(keyOf);
-        const keysById = new Map(input.rows.map((entry) => [keyOf(entry), entry.activeOrderKey]));
+        const keysById = new Map(
+          input.rows.map((entry) => [
+            keyOf(entry),
+            input.section === "active" ? activeThreadSortKey(entry) : entry.pinOrderKey,
+          ]),
+        );
         const plan = planSidebarThreadDrop({
           activeKey: keyOf(input.moved),
           activeSection: input.from ?? input.section,
@@ -1374,38 +1438,52 @@ describe("Working shelf (beta)", () => {
         expect(result.actualOrder).toEqual(result.targetOrder);
       });
 
-      it.each(["active", "pinned"] as const)(
-        "rejects rebalancing a keyed offline bound in %s",
-        (section) => {
-          const bound = thread("offline", offlineEnvironmentId, "m");
-          const neighbor = thread("neighbor");
-          const result = planDrop({
-            section,
-            rows: [bound, online, neighbor],
-            moved: online,
-            order: [bound, neighbor, online],
-          });
+      it("rejects rebalancing a keyed offline bound in pinned", () => {
+        const bound = thread("offline", offlineEnvironmentId, "m");
+        const neighbor = thread("neighbor");
+        const result = planDrop({
+          section: "pinned",
+          rows: [bound, online, neighbor],
+          moved: online,
+          order: [bound, neighbor, online],
+        });
 
-          expect(result.plan).toEqual({ kind: "none" });
-          expect(result.assignments).toEqual([]);
-        },
-      );
+        expect(result.plan).toEqual({ kind: "none" });
+        expect(result.assignments).toEqual([]);
+      });
 
-      it.each(["active", "pinned"] as const)(
-        "rejects crossing the frozen keyless boundary in %s",
-        (section) => {
-          const bound = {
-            ...offline,
-            createdAt:
-              section === "active" ? "2026-03-09T12:00:00.000Z" : "2026-03-09T10:00:00.000Z",
-          };
-          const order = section === "active" ? [online, bound] : [bound, online];
-          const result = planDrop({ section, rows: [bound, online], moved: online, order });
+      it("rejects crossing the frozen keyless boundary in pinned", () => {
+        const bound = { ...offline, createdAt: "2026-03-09T10:00:00.000Z" };
+        const result = planDrop({
+          section: "pinned",
+          rows: [bound, online],
+          moved: online,
+          order: [bound, online],
+        });
 
-          expect(result.plan).toEqual({ kind: "none" });
-          expect(result.assignments).toEqual([]);
-        },
-      );
+        expect(result.plan).toEqual({ kind: "none" });
+        expect(result.assignments).toEqual([]);
+      });
+
+      it.each([
+        ["an unarranged", null],
+        ["an arranged", "m"],
+      ] as const)("moves %s thread anywhere around an offline one in active", (_, key) => {
+        const neighbor = thread("neighbor");
+        const moved = {
+          ...thread("moved", onlineEnvironmentId, key),
+          createdAt: "2026-03-09T09:00:00.000Z",
+        };
+        const rows = [offline, neighbor, moved];
+        for (const order of [
+          [moved, offline, neighbor],
+          [offline, moved, neighbor],
+        ]) {
+          const result = planDrop({ section: "active", rows, moved, order });
+          expect(result.assignments.map(({ id }) => id)).toEqual([keyOf(moved)]);
+          expect(result.actualOrder).toEqual(result.targetOrder);
+        }
+      });
 
       it.each(["active", "pinned"] as const)(
         "allows realizable moves beside a frozen keyless row in %s",
@@ -1427,38 +1505,42 @@ describe("Working shelf (beta)", () => {
         },
       );
 
-      it.each(["active", "pinned"] as const)(
-        "checks fallback assignments to other rows at the %s boundary",
-        (section) => {
-          const neighbor = thread("neighbor");
-          const order =
-            section === "active" ? [neighbor, offline, online] : [online, offline, neighbor];
-          const result = planDrop({
-            section,
-            rows: [offline, online, neighbor],
-            moved: online,
-            order,
-          });
+      it("checks fallback assignments to other rows at the pinned boundary", () => {
+        const neighbor = thread("neighbor");
+        const result = planDrop({
+          section: "pinned",
+          rows: [offline, online, neighbor],
+          moved: online,
+          order: [online, offline, neighbor],
+        });
 
-          expect(result.plan).toEqual({ kind: "none" });
-        },
-      );
+        expect(result.plan).toEqual({ kind: "none" });
+      });
 
-      it.each(["active", "pinned"] as const)(
-        "rejects impossible pin/unpin placement across the %s boundary",
-        (section) => {
-          const order = section === "active" ? [online, offline] : [offline, online];
-          const result = planDrop({
-            section,
-            rows: [offline, online],
-            moved: online,
-            order,
-            from: section === "active" ? "pinned" : "active",
-          });
+      it("rejects impossible pin placement across the pinned boundary", () => {
+        const result = planDrop({
+          section: "pinned",
+          rows: [offline, online],
+          moved: online,
+          order: [offline, online],
+          from: "active",
+        });
 
-          expect(result.plan).toEqual({ kind: "none" });
-        },
-      );
+        expect(result.plan).toEqual({ kind: "none" });
+      });
+
+      it("unpins a thread above an offline one in active", () => {
+        const result = planDrop({
+          section: "active",
+          rows: [offline, online],
+          moved: online,
+          order: [online, offline],
+          from: "pinned",
+        });
+
+        expect(result.assignments.map(({ id }) => id)).toEqual([keyOf(online)]);
+        expect(result.actualOrder).toEqual(result.targetOrder);
+      });
     });
 
     it("only changes lifecycle when the inbox is time-ordered", () => {
@@ -1692,6 +1774,385 @@ describe("resolveSidebarFolderDot", () => {
     expect(resolveSidebarFolderDot([idle, working])).toBe("working");
     expect(resolveSidebarFolderDot([working, unread])).toBe("unread");
     expect(resolveSidebarFolderDot([unread, limited])).toBe("attention");
+    const waiting = { ...idle, runtime: { ...runtime, status: "idle" as const } };
+    expect(resolveSidebarFolderTally([idle])).toEqual([]);
+    expect(resolveSidebarFolderTally([working, waiting, unread, limited, working])).toEqual([
+      { status: "attention", count: 1 },
+      { status: "unread", count: 1 },
+      { status: "working", count: 2 },
+    ]);
+    expect(resolveSidebarFolderTally([waiting])).toEqual([{ status: "waiting", count: 1 }]);
+  });
+});
+
+describe("planThreadFolderMemberMove", () => {
+  const rows = (keys: Record<string, string | null>) =>
+    Object.entries(keys).map(([id, key], index) => ({
+      id,
+      createdAt: `2026-01-0${index + 1}T00:00:00.000Z`,
+      activeOrderKey: key,
+      pinOrderKey: key,
+    }));
+  const move = (
+    threads: ReturnType<typeof rows>,
+    sort: (threads: ReturnType<typeof rows>) => ReturnType<typeof rows>,
+    movedKey: string,
+    index: number,
+    writable: ReadonlySet<string> = new Set(threads.map((thread) => thread.id)),
+  ) => {
+    const groupKeys = sort(threads).map((thread) => thread.id);
+    const plan = planThreadFolderMemberMove({
+      groupKeys,
+      movedKey,
+      index,
+      keysById: new Map(threads.map((thread) => [thread.id, thread.activeOrderKey])),
+      writable,
+    });
+    if (plan === null) return null;
+    const assigned = new Map(plan.assignments.map(({ id, orderKey }) => [id, orderKey]));
+    const next = threads.map((thread) => {
+      const key = assigned.get(thread.id) ?? thread.activeOrderKey;
+      return { ...thread, activeOrderKey: key, pinOrderKey: key };
+    });
+    return { order: sort(next).map((thread) => thread.id), mark: plan.mark };
+  };
+
+  it("moves an active member and the shared sort keeps it there", () => {
+    // Keyless rows show newest first, and keyless rows lead keyed ones.
+    const threads = rows({ a: null, b: null, c: null });
+    expect(move(threads, sortActiveThreadsByOrderKey, "a", 0)).toEqual({
+      order: ["a", "c", "b"],
+      mark: { key: "c", side: "before" },
+    });
+    expect(move(threads, sortActiveThreadsByOrderKey, "c", 3)).toEqual({
+      order: ["b", "a", "c"],
+      mark: { key: "a", side: "after" },
+    });
+    const keyed = rows({ a: null, b: "a1", c: "a2" });
+    expect(move(keyed, sortActiveThreadsByOrderKey, "a", 2)?.order).toEqual(["b", "a", "c"]);
+    expect(move(keyed, sortActiveThreadsByOrderKey, "c", 0)?.order).toEqual(["c", "a", "b"]);
+  });
+
+  it("moves a pinned member among pinned members", () => {
+    // Keyed pinned rows lead keyless ones.
+    const threads = rows({ a: null, b: "a1", c: null });
+    expect(move(threads, sortPinnedThreadsByOrderKey, "c", 0)?.order).toEqual(["c", "b", "a"]);
+    expect(move(threads, sortPinnedThreadsByOrderKey, "b", 3)?.order).toEqual(["c", "a", "b"]);
+  });
+
+  it("does nothing for a drop in place or a member it cannot write", () => {
+    const threads = rows({ a: null, b: null, c: null });
+    expect(move(threads, sortActiveThreadsByOrderKey, "b", 1)).toBeNull();
+    expect(move(threads, sortActiveThreadsByOrderKey, "b", 2)).toBeNull();
+    expect(move(threads, sortActiveThreadsByOrderKey, "a", 0, new Set(["a"]))).toBeNull();
+  });
+});
+
+describe("foldSidebarThreadFolders", () => {
+  const folderKey = (id: string) => `${localEnvironmentId}:${id}`;
+  const folder = (id: string, threadIds: readonly ThreadId[]) => ({
+    environmentId: localEnvironmentId,
+    id: ThreadFolderId.make(id),
+    name: id,
+    icon: null,
+    rule: null,
+    autoFile: false,
+    ruleSetAt: null,
+    workspaceRoot: null,
+    pinnedAt: null,
+    parentFolderId: null as ThreadFolderId | null,
+    threadIds: [...threadIds],
+    createdAt: "2026-03-09T10:00:00Z",
+    updatedAt: "2026-03-09T10:00:00Z",
+  });
+  const base = {
+    pinnedThreads: [] as Thread[],
+    activeThreads: [] as Thread[],
+    workingThreads: [] as Thread[],
+    snoozedThreads: [] as Thread[],
+    settledThreads: [] as Thread[],
+    collapsedKeys: new Set<string>(),
+    parkedOpenKeys: new Set<string>(),
+    routeThreadKey: null,
+    shelfExpanded: { snoozed: true, settled: true },
+  };
+
+  it("keeps a mixed folder on top, pinned first, with parked members in a footer", () => {
+    const active = makeThread({ id: ThreadId.make("active"), activeOrderKey: "b" });
+    const working = makeThread({ id: ThreadId.make("working"), activeOrderKey: "a" });
+    const unfiled = makeThread({ id: ThreadId.make("unfiled") });
+    const pinned = makeThread({ id: ThreadId.make("pinned"), pinnedAt: "2026-03-09T10:00:00Z" });
+    const soon = makeThread({ id: ThreadId.make("soon"), snoozedUntil: "2026-03-10T09:00:00Z" });
+    const later = makeThread({ id: ThreadId.make("later"), snoozedUntil: "2026-03-12T14:00:00Z" });
+    const settled = makeThread({ id: ThreadId.make("settled") });
+    const input = {
+      ...base,
+      pinnedThreads: [pinned],
+      activeThreads: [active, unfiled],
+      workingThreads: [working],
+      snoozedThreads: [soon, later],
+      settledThreads: [settled],
+      folders: [
+        folder("work", [settled.id, active.id, later.id, soon.id, working.id, pinned.id]),
+        folder("empty", []),
+      ],
+    };
+    const result = foldSidebarThreadFolders(input);
+    const work = result.blocks[0]!;
+    expect(work.placement).toBe("open");
+    expect(work.rows).toEqual([
+      { thread: pinned, section: "pinned" },
+      { thread: working, section: "active" },
+      { thread: active, section: "active" },
+    ]);
+    // The footer names the soonest wake, whatever order the members were snoozed in.
+    expect(work.parked).toEqual({
+      expanded: false,
+      snoozedCount: 2,
+      settledCount: 1,
+      nextWakeAt: soon.snoozedUntil,
+    });
+    expect(work.liveThreads).toEqual([pinned, working, active]);
+    expect(result.blocks[1]).toMatchObject({ placement: "open", threads: [] });
+    expect(result.activeThreads).toEqual([unfiled]);
+    for (const shelf of [
+      result.pinnedThreads,
+      result.workingThreads,
+      result.snoozedThreads,
+      result.settledThreads,
+    ]) {
+      expect(shelf).toEqual([]);
+    }
+
+    const footerOpen = foldSidebarThreadFolders({
+      ...input,
+      parkedOpenKeys: new Set([folderKey("work")]),
+    });
+    expect(footerOpen.blocks[0]?.rows.map((row) => row.thread)).toEqual([
+      pinned,
+      working,
+      active,
+      soon,
+      later,
+      settled,
+    ]);
+    expect(footerOpen.blocks[0]?.parked?.expanded).toBe(true);
+
+    // A folded footer hides its members, even the open thread.
+    const routed = foldSidebarThreadFolders({ ...input, routeThreadKey: folderKey(later.id) });
+    expect(routed.blocks[0]?.rows.map((row) => row.thread)).not.toContain(later);
+
+    const collapsed = foldSidebarThreadFolders({
+      ...input,
+      collapsedKeys: new Set([folderKey("work")]),
+      routeThreadKey: folderKey(settled.id),
+    });
+    // A closed folder hides every member, the open thread included.
+    expect(collapsed.blocks[0]?.rows).toEqual([]);
+    expect(collapsed.blocks[0]?.hiddenThreads).toEqual([
+      pinned,
+      working,
+      active,
+      soon,
+      later,
+      settled,
+    ]);
+    expect(collapsed.blocks[0]?.parked).toBeNull();
+  });
+
+  it("moves a folder to the shelf all its members share, and back when one leaves", () => {
+    const a = makeThread({ id: ThreadId.make("a"), snoozedUntil: "2026-03-12T14:00:00Z" });
+    const b = makeThread({ id: ThreadId.make("b"), snoozedUntil: "2026-03-10T09:00:00Z" });
+    const snoozedFolder = foldSidebarThreadFolders({
+      ...base,
+      snoozedThreads: [a, b],
+      folders: [folder("f", [a.id, b.id])],
+    }).blocks[0]!;
+    expect(snoozedFolder).toMatchObject({
+      placement: "snoozed",
+      settled: false,
+      collapsed: false,
+      parked: null,
+      liveThreads: [],
+      snoozedCount: 2,
+      nextWakeAt: b.snoozedUntil,
+    });
+
+    // A message sent to one member wakes only that one; the folder returns to the top.
+    const woken = { ...b, snoozedUntil: null };
+    const oneWoken = foldSidebarThreadFolders({
+      ...base,
+      activeThreads: [woken],
+      snoozedThreads: [a],
+      folders: [folder("f", [a.id, b.id])],
+    }).blocks[0]!;
+    expect(oneWoken).toMatchObject({ placement: "open", nextWakeAt: null });
+    expect(oneWoken.rows).toEqual([{ thread: woken, section: "active" }]);
+    expect(oneWoken.parked).toMatchObject({ snoozedCount: 1, nextWakeAt: a.snoozedUntil });
+
+    // Running is no shelf: a working folder stays on top, its members in their usual rows.
+    const workingResult = foldSidebarThreadFolders({
+      ...base,
+      workingThreads: [a, b],
+      folders: [folder("f", [a.id, b.id])],
+    });
+    const working = workingResult.blocks[0]!;
+    expect(working.placement).toBe("open");
+    expect(working.collapsed).toBe(false);
+    expect(working.liveThreads).toEqual([a, b]);
+    expect(workingResult.workingThreads).toEqual([]);
+
+    // A pinned member keeps a folder on top.
+    const pinnedWorking = foldSidebarThreadFolders({
+      ...base,
+      pinnedThreads: [a],
+      workingThreads: [b],
+      folders: [folder("f", [a.id, b.id])],
+    }).blocks[0]!;
+    expect(pinnedWorking.placement).toBe("open");
+
+    // Shelf folders fold away with a closed shelf; settled ones also start collapsed.
+    const closedShelf = foldSidebarThreadFolders({
+      ...base,
+      snoozedThreads: [a, b],
+      folders: [folder("f", [a.id, b.id])],
+      shelfExpanded: { snoozed: false, settled: true },
+    }).blocks[0]!;
+    expect(closedShelf.collapsed).toBe(true);
+    // A closed shelf still shows the open thread, unlike a folder the user closed.
+    const closedShelfRoute = {
+      ...base,
+      snoozedThreads: [a, b],
+      folders: [folder("f", [a.id, b.id])],
+      shelfExpanded: { snoozed: false, settled: true },
+      routeThreadKey: folderKey(a.id),
+    };
+    expect(foldSidebarThreadFolders(closedShelfRoute).blocks[0]?.rows).toEqual([
+      { thread: a, section: "snoozed" },
+    ]);
+    expect(
+      foldSidebarThreadFolders({
+        ...closedShelfRoute,
+        collapsedKeys: new Set([folderKey("f")]),
+      }).blocks[0]?.rows,
+    ).toEqual([]);
+    const settled = foldSidebarThreadFolders({
+      ...base,
+      settledThreads: [a],
+      folders: [folder("f", [a.id])],
+    }).blocks[0]!;
+    expect(settled).toMatchObject({ placement: "settled", settled: true, collapsed: true });
+    // A pinned folder stays on top even when every member is settled.
+    const pinnedSettled = foldSidebarThreadFolders({
+      ...base,
+      settledThreads: [a],
+      folders: [{ ...folder("f", [a.id]), pinnedAt: "2026-03-09T10:00:00Z" }],
+    }).blocks[0]!;
+    expect(pinnedSettled).toMatchObject({
+      placement: "open",
+      settled: false,
+      allSettled: true,
+      collapsed: false,
+    });
+    const settledOpened = foldSidebarThreadFolders({
+      ...base,
+      settledThreads: [a],
+      folders: [folder("f", [a.id])],
+      collapsedKeys: new Set([folderKey("f")]),
+    }).blocks[0]!;
+    expect(settledOpened.rows).toEqual([{ thread: a, section: "settled" }]);
+
+    // Reorder works against stored order: [U, A, B] with A and B pinned shows [A, B, U].
+    const stored = [
+      folder("U", []),
+      { ...folder("A", []), pinnedAt: "2026-03-09T10:00:00Z" },
+      { ...folder("B", []), pinnedAt: "2026-03-09T10:00:00Z" },
+    ];
+    const blocks = foldSidebarThreadFolders({ ...base, folders: stored }).blocks;
+    const section = resolveThreadFolderSection(stored[1]!, blocks, stored);
+    expect(section.shown.map((candidate) => candidate.id)).toEqual(["A", "B"]);
+    expect(
+      resolveFolderReorder(
+        section.order,
+        section.shown.map((candidate) => candidate.id),
+        stored[1]!.id,
+        2,
+      ),
+    ).toEqual({ beforeFolderId: null });
+  });
+
+  it("shows subfolders inside their parent, folding and shelving with it", () => {
+    const a = makeThread({ id: ThreadId.make("a") });
+    const b = makeThread({ id: ThreadId.make("b") });
+    const c = makeThread({ id: ThreadId.make("c") });
+    const sub = (id: string, threadIds: readonly ThreadId[]) => ({
+      ...folder(id, threadIds),
+      parentFolderId: ThreadFolderId.make("pay"),
+    });
+    const folders = [folder("pay", [a.id]), sub("api", [b.id]), sub("client", [c.id])];
+    const open = foldSidebarThreadFolders({ ...base, activeThreads: [a, b, c], folders }).blocks;
+    expect(open.map((block) => [block.key, block.parentKey, block.shown])).toEqual([
+      [folderKey("pay"), null, true],
+      [folderKey("api"), folderKey("pay"), true],
+      [folderKey("client"), folderKey("pay"), true],
+    ]);
+    // A parent's header counts its subfolders' threads; its rows are only its own.
+    expect(open[0]).toMatchObject({ threads: [a], groupThreads: [a, b, c], subfolderCount: 2 });
+    expect(open[0]!.rows.map((row) => row.thread)).toEqual([a]);
+    expect(open[0]!.liveThreads).toEqual([a, b, c]);
+
+    // A subfolder folds on its own; a closed parent hides its subfolders and counts them.
+    const childClosed = foldSidebarThreadFolders({
+      ...base,
+      activeThreads: [a, b, c],
+      folders,
+      collapsedKeys: new Set([folderKey("api")]),
+    }).blocks;
+    expect(childClosed[1]).toMatchObject({ collapsed: true, shown: true, rows: [] });
+    expect(childClosed[2]!.rows.map((row) => row.thread)).toEqual([c]);
+    const parentClosed = foldSidebarThreadFolders({
+      ...base,
+      activeThreads: [a, b, c],
+      folders,
+      collapsedKeys: new Set([folderKey("pay")]),
+    }).blocks;
+    expect(parentClosed.map((block) => [block.shown, block.rows.length])).toEqual([
+      [true, 0],
+      [false, 0],
+      [false, 0],
+    ]);
+    expect(parentClosed[0]!.hiddenThreads).toEqual([a, b, c]);
+
+    // The whole parent moves to a shelf only when every thread in it, subfolders too, is there.
+    const parentSettledOnly = foldSidebarThreadFolders({
+      ...base,
+      activeThreads: [b, c],
+      settledThreads: [a],
+      folders,
+    }).blocks;
+    expect(parentSettledOnly.map((block) => block.placement)).toEqual(["open", "open", "open"]);
+    const allSnoozed = [a, b, c].map((thread) => ({
+      ...thread,
+      snoozedUntil: "2026-03-12T14:00:00Z",
+    }));
+    const snoozed = foldSidebarThreadFolders({
+      ...base,
+      snoozedThreads: allSnoozed,
+      folders,
+      shelfExpanded: { snoozed: false, settled: true },
+      routeThreadKey: folderKey("c"),
+    }).blocks;
+    expect(snoozed.map((block) => block.placement)).toEqual(["snoozed", "snoozed", "snoozed"]);
+    // A closed shelf keeps only the way to the open thread: its parent and its subfolder.
+    expect(snoozed.map((block) => block.shown)).toEqual([true, false, true]);
+    expect(snoozed[0]!.snoozedCount).toBe(3);
+
+    // Subfolders move only among their siblings.
+    const section = resolveThreadFolderSection(folders[2]!, open, folders);
+    expect(section.shown.map((candidate) => candidate.id)).toEqual(["api", "client"]);
+    expect(resolveThreadFolderSection(folders[0]!, open, folders).shown.map((f) => f.id)).toEqual([
+      "pay",
+    ]);
   });
 });
 
@@ -1702,5 +2163,87 @@ describe("shouldCreateNewThreadInCurrentProject", () => {
     expect(shouldCreateNewThreadInCurrentProject(false, 1, 3)).toBe(true);
     expect(shouldCreateNewThreadInCurrentProject(false, 0, 0)).toBe(true);
     expect(shouldCreateNewThreadInCurrentProject(true, 2, 2)).toBe(true);
+  });
+});
+
+describe("resolveScopedNewThreadProjectRef", () => {
+  const local = { environmentId: "env-local", projectId: "api" };
+  const remote = { environmentId: "env-remote", projectId: "api-remote" };
+  const api = { environmentId: "env-local", id: "api", memberProjectRefs: [local, remote] };
+  const web = {
+    environmentId: "env-local",
+    id: "web",
+    memberProjectRefs: [{ environmentId: "env-local", projectId: "web" }],
+  };
+  const viewedWeb = { environmentId: "env-local", projectId: "web" };
+
+  it("starts in the one scoped project even while another project's thread is open", () => {
+    expect(
+      resolveScopedNewThreadProjectRef({
+        shiftKey: false,
+        scopedProjectGroups: [api],
+        viewed: viewedWeb,
+      }),
+    ).toBe(local);
+    expect(
+      resolveScopedNewThreadProjectRef({
+        shiftKey: false,
+        scopedProjectGroups: [api],
+        viewed: null,
+      }),
+    ).toBe(local);
+  });
+
+  it("keeps the viewed thread's environment when that thread is in the scoped project", () => {
+    expect(
+      resolveScopedNewThreadProjectRef({
+        shiftKey: false,
+        scopedProjectGroups: [api],
+        viewed: { environmentId: "env-remote", projectId: "api-remote" },
+      }),
+    ).toBe(remote);
+  });
+
+  it("leaves Shift+click, no scope and several scoped projects to the existing rule", () => {
+    expect(
+      resolveScopedNewThreadProjectRef({
+        shiftKey: true,
+        scopedProjectGroups: [api],
+        viewed: viewedWeb,
+      }),
+    ).toBeNull();
+    expect(
+      resolveScopedNewThreadProjectRef({
+        shiftKey: false,
+        scopedProjectGroups: [],
+        viewed: viewedWeb,
+      }),
+    ).toBeNull();
+    expect(
+      resolveScopedNewThreadProjectRef({
+        shiftKey: false,
+        scopedProjectGroups: [api, web],
+        viewed: viewedWeb,
+      }),
+    ).toBeNull();
+  });
+});
+
+describe("filterSidebarProjectScopeItems", () => {
+  it("hides Add project and All projects while searching", () => {
+    const items = [
+      { value: ADD_PROJECT_SCOPE_ITEM_VALUE, label: "Add project" },
+      { value: "all", label: "All projects" },
+      { value: "p1", label: "project" },
+    ];
+    const filter = (query: string) =>
+      filterSidebarProjectScopeItems({
+        items,
+        query,
+        matches: (item, q) => item.label.includes(q),
+      }).map((item) => item.value);
+
+    expect(filter("")).toEqual([ADD_PROJECT_SCOPE_ITEM_VALUE, "all", "p1"]);
+    expect(filter("project")).toEqual(["p1"]);
   });
 });

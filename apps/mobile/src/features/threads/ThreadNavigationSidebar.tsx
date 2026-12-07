@@ -68,6 +68,8 @@ import {
   ThreadListV2ShowMoreRow,
   ThreadListV2SnoozedShelfHeader,
   ThreadListV2WorkingShelfHeader,
+  ThreadListV2FolderHeader,
+  ThreadListV2FolderParkedRow,
 } from "./thread-list-v2-items";
 import { useThreadRowProviderInstanceResolver } from "./thread-provider-instance";
 import type { ThreadPrPresentation } from "../../state/thread-pr-presentation";
@@ -137,6 +139,16 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
   const openSwipeableRef = useRef<SwipeableMethods | null>(null);
   const sidebarScrollGesture = useNativeGesture();
   const {
+    moveThreadToFolder,
+    createFolder,
+    renameFolder,
+    deleteFolder,
+    moveFolder,
+    createSubfolder,
+    nestFolder,
+    setFolderCollect,
+    applyFolderRule,
+    parkFolder,
     archiveThread,
     confirmDeleteThread,
     settleThread,
@@ -246,6 +258,8 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
   const showMoreSettled = () =>
     setSettledVisibleCount((count) => count + THREAD_LIST_V2_SETTLED_PAGE_COUNT);
   const {
+    collapsedFolders,
+    toggleFolder,
     loaded: shelfPreferencesLoaded,
     settledShelfExpanded,
     snoozedShelfExpanded,
@@ -267,16 +281,19 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
     autoSettleOptOutEnvironmentIds,
     pinReorderEnvironmentIds,
     activeReorderEnvironmentIds,
+    threadFolderEnvironmentIds,
     titleRegenerationEnvironmentIds,
   } = listEnvironments;
   const resolveProviderInstance = useThreadRowProviderInstanceResolver(providersByEnvironmentId);
   const pendingOrder = usePendingThreadOrder();
   const {
+    folders,
     layout: threadListV2Layout,
     items: threadListV2Items,
     contentOnlyThreadKeys,
     olderSettledShelf,
   } = useThreadListV2({
+    collapsedFolders,
     threads: launchingThreads,
     pendingTasks,
     environmentId: options.selectedEnvironmentId,
@@ -358,6 +375,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
   });
   // Recycle equality needs project/search data for titles and favicons; keep the minute clock on items to limit updates.
   const listExtraData = {
+    folders,
     activeNewTask,
     selectedThreadKey: selectedThreadKey ?? "",
     projectByKey,
@@ -367,7 +385,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
     threadSearchMatchByKey,
     workingShelfEnabled,
   };
-  useThreadJumpShortcuts(listItems, handleSelectThread);
+  useThreadJumpShortcuts(listItems, handleSelectThread, props.onOpenPendingTask);
   const sidebarItemsAreEqual = (previous: SidebarListItem, item: SidebarListItem): boolean => {
     if (isThreadListV2ListItem(previous) && isThreadListV2ListItem(item)) {
       return threadListV2ListItemsAreEqual(previous, item);
@@ -470,10 +488,15 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
             snoozePresets={snoozePresetsByEnvironmentId.get(thread.environmentId)}
             pinningSupported={pinningEnvironmentIds.has(thread.environmentId)}
             autoSettleOptOutSupported={autoSettleOptOutEnvironmentIds.has(thread.environmentId)}
+            folders={folders}
+            foldersSupported={threadFolderEnvironmentIds.has(thread.environmentId)}
+            onMoveThreadToFolder={moveThreadToFolder}
+            onCreateFolder={createFolder}
             reorderSupported={
-              item.item.pinned
+              !item.item.folderKey &&
+              (item.item.pinned
                 ? pinReorderEnvironmentIds.has(thread.environmentId)
-                : !workingShelfEnabled && activeReorderEnvironmentIds.has(thread.environmentId)
+                : !workingShelfEnabled && activeReorderEnvironmentIds.has(thread.environmentId))
             }
             canMoveUp={item.canMoveUp}
             canMoveDown={item.canMoveDown}
@@ -490,6 +513,28 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
           />
         );
       }
+      case "v2-folder-header":
+        return (
+          <ThreadListV2FolderHeader
+            item={item}
+            pane="sidebar"
+            onToggle={toggleFolder}
+            onMove={moveFolder}
+            onCreateSubfolder={createSubfolder}
+            onNest={nestFolder}
+            onCollect={setFolderCollect}
+            onApplyRule={applyFolderRule}
+            onPark={parkFolder}
+            snoozePresets={snoozePresetsByEnvironmentId.get(item.environmentId)}
+            onRename={renameFolder}
+            onDelete={deleteFolder}
+            environmentLabel={
+              Object.keys(savedConnectionsById).length > 1
+                ? savedConnectionsById[item.environmentId]?.environmentLabel
+                : null
+            }
+          />
+        );
       case "v2-working-shelf":
         return (
           <ThreadListV2WorkingShelfHeader
@@ -509,6 +554,10 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
             onToggle={toggleSnoozedShelf}
             pane="sidebar"
           />
+        );
+      case "v2-folder-parked":
+        return (
+          <ThreadListV2FolderParkedRow item={item.header} onToggle={toggleFolder} pane="sidebar" />
         );
       case "v2-settled-shelf":
         return (

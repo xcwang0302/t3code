@@ -25,6 +25,7 @@ import {
   RunId,
   RuntimeRequestId,
   ThreadId,
+  ThreadFolderId,
 } from "@t3tools/contracts";
 import type { MenuAction } from "@react-native-menu/menu";
 import { describe, expect, it, vi } from "vite-plus/test";
@@ -887,6 +888,9 @@ describe("buildThreadListV2ListItems", () => {
               : "settled-shelf",
       ),
     ).toEqual(["unsent", "queued-1", "queued-2", "active", "settled-shelf", "settled"]);
+    expect(threadJumpTarget(items, "thread.jump.1")).toMatchObject({
+      pendingTask: { draftKey: "new-task:unsent" },
+    });
     expect(
       items.flatMap((item) => (item.type === "v2-pending" ? [item.showPendingDivider] : [])),
     ).toEqual([true, false, false]);
@@ -935,9 +939,17 @@ describe("buildThreadListV2ListItems", () => {
       "v2-settled-shelf",
       "v2-thread",
     ]);
-    expect(threadJumpTarget(items, "thread.jump.1")?.id).toBe("active");
-    expect(threadJumpTarget(items, "thread.jump.2")?.id).toBe("settled");
-    expect(threadJumpTarget(items, "thread.jump.3")).toBeNull();
+    expect(threadJumpTarget(items, "thread.jump.1")).toMatchObject({
+      type: "v2-pending",
+      pendingTask: { key: "pending-task:queued" },
+    });
+    expect(threadJumpTarget(items, "thread.jump.2")).toMatchObject({
+      item: { thread: { id: "active" } },
+    });
+    expect(threadJumpTarget(items, "thread.jump.3")).toMatchObject({
+      item: { thread: { id: "settled" } },
+    });
+    expect(threadJumpTarget(items, "thread.jump.4")).toBeNull();
   });
 });
 
@@ -1188,11 +1200,12 @@ describe("thread drag destinations", () => {
         assignments,
       });
       expect(pending.orderedIds).toEqual([ids[3], ids[0], ids[1], ids[2]]);
+      const field = section === "pinned" ? "pinOrderKey" : "activeOrderKey";
       const confirmed = ordered.map((row) => ({
         ...row,
-        [section === "pinned" ? "pinOrderKey" : "activeOrderKey"]: assignments.find(
-          (a) => a.id === `${row.environmentId}:${row.id}`,
-        )!.orderKey,
+        [field]:
+          assignments.find((a) => a.id === `${row.environmentId}:${row.id}`)?.orderKey ??
+          row[field],
       }));
       expect(
         getThreadListV2OrderedSection({ threads: confirmed, section, now: NOW }).map(
@@ -1205,7 +1218,7 @@ describe("thread drag destinations", () => {
     },
   );
 
-  it("refuses a drop that would need to rewrite an old server's keyless row", () => {
+  it("moves past an old server's keyless row by writing only the moved row", () => {
     const old = EnvironmentId.make("old-server");
     const ordered = [environmentId, old, environmentId].map((env, index) =>
       makeThread({
@@ -1220,11 +1233,11 @@ describe("thread drag destinations", () => {
         section: "active",
         reorderableEnvironmentIds: new Set([environmentId]),
       })(`${environmentId}:2`, { targetId: `${environmentId}:0`, placement: "before" }),
-    ).toBeNull();
+    ).toEqual([{ id: `${environmentId}:2`, orderKey: expect.any(String) }]);
   });
 });
 
-it("allows a long drop past an old server even when both adjacent moves fail", () => {
+it("moves past an old server one step or in a long drop", () => {
   const old = EnvironmentId.make("old-server");
   const ordered = [
     makeThread({ id: ThreadId.make("a"), title: "a" }),
@@ -1239,7 +1252,7 @@ it("allows a long drop past an old server even when both adjacent moves fail", (
   });
   const movedId = `${environmentId}:a`;
   expect(planner(movedId, "up")).toBeNull();
-  expect(planner(movedId, "down")).toBeNull();
+  expect(planner(movedId, "down")?.map(({ id }) => id)).toEqual([movedId]);
   const assignments = planner(movedId, { targetId: `${environmentId}:d`, placement: "after" });
   expect(assignments).toHaveLength(1);
   expect(assignments![0]!.id).toBe(movedId);
@@ -1792,6 +1805,35 @@ describe("Working section beta", () => {
         thread.id === "finished-early" ? Date.parse("2026-06-01T04:00:00.000Z") : undefined,
     });
     expect(ids(layout).slice(1)).toEqual(["finished-early", "finished-late", "asks-approval"]);
+    // A folder keeps the same inbox order for its members, not their manual order.
+    const filed = build({
+      threads: threads.map((thread) =>
+        thread.id === "finished-early" ? { ...thread, activeOrderKey: "a0" } : thread,
+      ),
+      inboxReturnAt: (thread) =>
+        thread.id === "finished-early" ? Date.parse("2026-06-01T04:00:00.000Z") : undefined,
+      folders: [
+        {
+          environmentId,
+          id: ThreadFolderId.make("inbox"),
+          name: "Inbox",
+          icon: null,
+          threadIds: [ThreadId.make("finished-late"), ThreadId.make("finished-early")],
+          rule: null,
+          autoFile: false,
+          ruleSetAt: null,
+          workspaceRoot: null,
+          pinnedAt: null,
+          parentFolderId: null,
+          createdAt: NOW,
+          updatedAt: NOW,
+        },
+      ],
+    });
+    expect(filed.items.filter((item) => item.folderKey).map((item) => item.thread.id)).toEqual([
+      "finished-early",
+      "finished-late",
+    ]);
   });
 
   it("places the shelf after queued tasks and before snoozed and settled threads", () => {
@@ -1850,6 +1892,377 @@ describe("Working section beta", () => {
       "v2-settled-shelf",
       "settled",
     ]);
+  });
+});
+
+describe("thread folders", () => {
+  it("keeps every member in its folder, ordered by pinned, active, snoozed and settled", () => {
+    const active = makeThread({ id: ThreadId.make("active"), title: "Active" });
+    const filed = makeThread({ id: ThreadId.make("filed"), title: "Filed" });
+    const working = makeThread({ id: ThreadId.make("working"), title: "Working" });
+    const pinned = makeThread({ id: ThreadId.make("pinned"), title: "Pinned", pinnedAt: NOW });
+    const settled = makeThread({
+      id: ThreadId.make("settled"),
+      title: "Settled",
+      settledOverride: "settled",
+    });
+    const snoozed = makeThread({
+      id: ThreadId.make("snoozed"),
+      title: "Snoozed",
+      snoozedUntil: "2026-06-03T00:00:00.000Z",
+    });
+    const folder = {
+      environmentId,
+      id: ThreadFolderId.make("folder"),
+      name: "Work",
+      icon: null,
+      threadIds: [filed.id, pinned.id, settled.id, snoozed.id],
+      rule: null,
+      autoFile: false,
+      ruleSetAt: null,
+      workspaceRoot: null,
+      pinnedAt: null,
+      parentFolderId: null,
+      createdAt: NOW,
+      updatedAt: NOW,
+    };
+    const folders = [
+      folder,
+      { ...folder, id: ThreadFolderId.make("empty"), name: "Empty", threadIds: [] },
+    ];
+    const input = {
+      threads: [active, filed, working, pinned, settled, snoozed],
+      folders,
+      environmentId: null,
+      searchQuery: "",
+      now: NOW,
+      workingShelfEnabled: true,
+      workingShelfExpanded: true,
+      snoozedShelfExpanded: true,
+      isWorking: (thread: EnvironmentThreadShell) => thread === working || thread === filed,
+    };
+    const layout = buildThreadListV2Items(input);
+    const items = buildThreadListV2ListItems({
+      ...layout,
+      pendingTasks: [],
+      folderHeaders: layout.folderHeaders,
+    });
+    expect(
+      items.map((item) => (item.type === "v2-thread" ? item.item.thread.id : item.type)),
+    ).toEqual([
+      active.id,
+      "v2-folder-header",
+      pinned.id,
+      filed.id,
+      "v2-folder-parked",
+      "v2-folder-header",
+      "v2-working-shelf",
+      working.id,
+    ]);
+    expect(layout.folderHeaders.map((header) => header.count)).toEqual([4, 0]);
+    expect(layout.folderHeaders[0]).toMatchObject({
+      parked: { snoozedCount: 1, settledCount: 1, expanded: false },
+      nextWakeAt: snoozed.snoozedUntil,
+    });
+    // A folded footer hides its members, even the open thread.
+    expect(
+      buildThreadListV2Items({
+        ...input,
+        selectedThreadKey: environmentId + ":" + snoozed.id,
+      }).items.some((item) => item.thread.id === snoozed.id),
+    ).toBe(false);
+    // Pressing the footer lists the parked members under it, after the live ones.
+    const parkedOpen = buildThreadListV2Items({
+      ...input,
+      collapsedFolderKeys: new Set([environmentId + ":folder:parked"]),
+    });
+    expect(
+      buildThreadListV2ListItems({ ...parkedOpen, pendingTasks: [] })
+        .map((item) => (item.type === "v2-thread" ? item.item.thread.id : item.type))
+        .slice(1, 7),
+    ).toEqual([
+      "v2-folder-header",
+      pinned.id,
+      filed.id,
+      "v2-folder-parked",
+      snoozed.id,
+      settled.id,
+    ]);
+    expect(layout.snoozedCount).toBe(0);
+    expect(layout.settledCount).toBe(0);
+    const collapsed = buildThreadListV2Items({
+      ...input,
+      collapsedFolderKeys: new Set([environmentId + ":folder"]),
+    });
+    expect(collapsed.items.map((item) => item.thread.id)).toEqual([active.id, working.id]);
+    for (const member of [filed, pinned, snoozed, settled]) {
+      const selectedMember = buildThreadListV2Items({
+        ...input,
+        collapsedFolderKeys: new Set([environmentId + ":folder"]),
+        selectedThreadKey: environmentId + ":" + member.id,
+      });
+      expect(
+        selectedMember.items.filter((item) => item.folderKey).map((item) => item.thread.id),
+      ).toEqual([member.id]);
+      expect(selectedMember.folderHeaders[0]?.hiddenCount).toBe(3);
+    }
+    const selected = buildThreadListV2Items({
+      ...input,
+      collapsedFolderKeys: new Set([environmentId + ":folder"]),
+      selectedThreadKey: environmentId + ":" + filed.id,
+    });
+    expect(selected.items.some((item) => item.thread.id === filed.id)).toBe(true);
+    const settledFolder = buildThreadListV2Items({
+      ...input,
+      folders: [{ ...folder, threadIds: [settled.id] }],
+    });
+    expect(settledFolder.folderHeaders.map((header) => header.index)).toEqual([
+      settledFolder.settledShelfHeaderIndex,
+    ]);
+    expect(settledFolder.settledCount).toBe(1);
+    // A pinned all-settled folder stays on top but still offers Un-settle.
+    const pinnedSettled = buildThreadListV2Items({
+      ...input,
+      folders: [{ ...folder, threadIds: [settled.id], pinnedAt: NOW }],
+    });
+    expect(pinnedSettled.folderHeaders[0]).toMatchObject({
+      placement: "open",
+      settled: false,
+      allSettled: true,
+    });
+    expect(
+      buildThreadListV2ListItems({ ...settledFolder, pendingTasks: [] })
+        .map((item) => (item.type === "v2-thread" ? item.item.thread.id : item.type))
+        .slice(-2),
+    ).toEqual(["v2-settled-shelf", "v2-folder-header"]);
+    expect(
+      settledFolder.items.filter((item) => item.folderKey).map((item) => item.thread.id),
+    ).toEqual([]);
+    for (const threads of [[settled], [working, settled]]) {
+      const layout = buildThreadListV2Items({
+        ...input,
+        threads,
+        folders: [{ ...folder, threadIds: [settled.id] }],
+        collapsedFolderKeys: new Set([environmentId + ":folder"]),
+      });
+      expect(
+        buildThreadListV2ListItems({ ...layout, pendingTasks: [] }).map((item) =>
+          item.type === "v2-thread" ? item.item.thread.id : item.type,
+        ),
+      ).toEqual([
+        ...(threads.length > 1 ? ["v2-working-shelf", working.id] : []),
+        "v2-settled-shelf",
+        "v2-folder-header",
+        settled.id,
+      ]);
+    }
+    expect(
+      getThreadListV2OrderedSection({ ...input, section: "active" }).map((thread) => thread.id),
+    ).toEqual([active.id, working.id]);
+    expect(
+      getThreadListV2OrderedSection({ ...input, section: "pinned" }).map((thread) => thread.id),
+    ).toEqual([]);
+    const search = buildThreadListV2Items({ ...input, searchQuery: "Filed" });
+    expect(search.items.map((item) => item.thread.id)).toEqual([filed.id]);
+    expect(search.folderHeaders).toEqual([]);
+  });
+
+  it("moves a folder to the shelf all its members share, and back when one wakes", () => {
+    const later = makeThread({
+      id: ThreadId.make("later"),
+      title: "Later",
+      snoozedUntil: "2026-06-04T00:00:00.000Z",
+    });
+    const soon = makeThread({
+      id: ThreadId.make("soon"),
+      title: "Soon",
+      snoozedUntil: "2026-06-03T00:00:00.000Z",
+    });
+    const folder = {
+      environmentId,
+      id: ThreadFolderId.make("folder"),
+      name: "Work",
+      icon: null,
+      threadIds: [later.id, soon.id],
+      rule: null,
+      autoFile: false,
+      ruleSetAt: null,
+      workspaceRoot: null,
+      pinnedAt: null,
+      parentFolderId: null,
+      createdAt: NOW,
+      updatedAt: NOW,
+    };
+    const input = {
+      threads: [later, soon],
+      folders: [folder],
+      environmentId: null,
+      searchQuery: "",
+      now: NOW,
+      workingShelfEnabled: true,
+      workingShelfExpanded: true,
+      snoozedShelfExpanded: true,
+    };
+    const ids = (layout: ReturnType<typeof buildThreadListV2Items>) =>
+      buildThreadListV2ListItems({ ...layout, pendingTasks: [] }).map((item) =>
+        item.type === "v2-thread" ? item.item.thread.id : item.type,
+      );
+    const snoozed = buildThreadListV2Items(input);
+    expect(snoozed.snoozedCount).toBe(2);
+    expect(snoozed.folderHeaders[0]).toMatchObject({ placement: "snoozed", snoozedCount: 2 });
+    expect(ids(snoozed)).toEqual(["v2-snoozed-shelf", "v2-folder-header", soon.id, later.id]);
+
+    // A message to one member clears its snooze; the folder goes back to the top.
+    const woken = buildThreadListV2Items({
+      ...input,
+      threads: [later, { ...soon, snoozedUntil: null }],
+    });
+    expect(woken.folderHeaders[0]).toMatchObject({ placement: "open", snoozableCount: 1 });
+    // A snooze that has passed no longer counts toward Wake folder.
+    const expired = buildThreadListV2Items({
+      ...input,
+      threads: [later, { ...soon, snoozedUntil: "2026-01-01T00:00:00.000Z" }],
+    });
+    expect(expired.folderHeaders[0]?.snoozedCount).toBe(1);
+    expect(woken.snoozedCount).toBe(0);
+    expect(ids(woken)[0]).toBe("v2-folder-header");
+  });
+
+  it("shows subfolders under their parent, each folding on its own", () => {
+    const own = makeThread({ id: ThreadId.make("own"), title: "Own" });
+    const inApi = makeThread({ id: ThreadId.make("in-api"), title: "In api" });
+    const inClient = makeThread({
+      id: ThreadId.make("in-client"),
+      title: "In client",
+      snoozedUntil: "2026-06-03T00:00:00.000Z",
+    });
+    const base = {
+      environmentId,
+      icon: null,
+      rule: null,
+      autoFile: false,
+      ruleSetAt: null,
+      workspaceRoot: null,
+      pinnedAt: null,
+      parentFolderId: null as ThreadFolderId | null,
+      createdAt: NOW,
+      updatedAt: NOW,
+    };
+    const pay = { ...base, id: ThreadFolderId.make("pay"), name: "Pay", threadIds: [own.id] };
+    const sub = (id: string, name: string, threadIds: ThreadId[]) => ({
+      ...base,
+      id: ThreadFolderId.make(id),
+      name,
+      threadIds,
+      parentFolderId: pay.id,
+    });
+    const ops = { ...base, id: ThreadFolderId.make("ops"), name: "Ops", threadIds: [] };
+    const input = {
+      threads: [own, inApi, inClient],
+      folders: [sub("api", "Api", [inApi.id]), ops, pay, sub("client", "Client", [inClient.id])],
+      environmentId: null,
+      searchQuery: "",
+      now: NOW,
+      snoozedShelfExpanded: true,
+    };
+    const ids = (layout: ReturnType<typeof buildThreadListV2Items>) =>
+      buildThreadListV2ListItems({ ...layout, pendingTasks: [] }).map((item) =>
+        item.type === "v2-thread"
+          ? item.item.thread.id
+          : item.type === "v2-folder-header"
+            ? `folder:${item.folder.id}`
+            : item.type,
+      );
+    const layout = buildThreadListV2Items(input);
+    expect(ids(layout)).toEqual([
+      "folder:ops",
+      "folder:pay",
+      own.id,
+      "folder:api",
+      inApi.id,
+      "folder:client",
+      "v2-folder-parked",
+    ]);
+    // A parent's header counts its subfolders' threads.
+    expect(
+      layout.folderHeaders.map((header) => [header.folder.id, header.depth, header.count]),
+    ).toEqual([
+      ["ops", 0, 0],
+      ["pay", 0, 3],
+      ["api", 1, 1],
+      ["client", 1, 1],
+    ]);
+    expect(layout.folderHeaders[1]).toMatchObject({ snoozedCount: 1, snoozableCount: 2 });
+    // Move up/down stays among siblings.
+    expect(layout.folderHeaders[1]!.sectionFolders.map((folder) => folder.id)).toEqual([
+      "ops",
+      "pay",
+    ]);
+    expect(layout.folderHeaders[2]!.sectionFolders.map((folder) => folder.id)).toEqual([
+      "api",
+      "client",
+    ]);
+    // "Move to…" lists full paths and disables places that would make a third level.
+    expect(
+      layout.folderHeaders[0]!.destinations.map((entry) => [
+        entry.path,
+        entry.current,
+        entry.disabled,
+      ]),
+    ).toEqual([
+      ["Ops", false, true],
+      ["Pay", false, false],
+      ["Pay / Api", false, true],
+      ["Pay / Client", false, true],
+    ]);
+
+    // A closed parent hides its subfolders and counts them; a subfolder folds on its own.
+    const closed = buildThreadListV2Items({
+      ...input,
+      collapsedFolderKeys: new Set([environmentId + ":pay"]),
+    });
+    expect(ids(closed)).toEqual(["folder:ops", "folder:pay"]);
+    expect(closed.folderHeaders[1]).toMatchObject({ expanded: false, hiddenCount: 3 });
+    expect(
+      ids(
+        buildThreadListV2Items({
+          ...input,
+          collapsedFolderKeys: new Set([environmentId + ":pay"]),
+          selectedThreadKey: environmentId + ":" + inApi.id,
+        }),
+      ),
+    ).toEqual(["folder:ops", "folder:pay", inApi.id]);
+    expect(
+      ids(
+        buildThreadListV2Items({
+          ...input,
+          collapsedFolderKeys: new Set([environmentId + ":api"]),
+        }),
+      ),
+    ).toEqual([
+      "folder:ops",
+      "folder:pay",
+      own.id,
+      "folder:api",
+      "folder:client",
+      "v2-folder-parked",
+    ]);
+
+    // The parent takes a shelf only with every thread in it, subfolders included.
+    const allSnoozed = buildThreadListV2Items({
+      ...input,
+      threads: [own, inApi, inClient].map((thread) => ({
+        ...thread,
+        snoozedUntil: "2026-06-03T00:00:00.000Z",
+      })),
+    });
+    expect(allSnoozed.folderHeaders.map((header) => header.placement)).toEqual([
+      "open",
+      "snoozed",
+      "snoozed",
+      "snoozed",
+    ]);
+    expect(allSnoozed.snoozedCount).toBe(3);
   });
 });
 

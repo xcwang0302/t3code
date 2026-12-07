@@ -5,6 +5,9 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import {
   DEFAULT_SERVER_SETTINGS,
+  type BoardCard,
+  type BoardMutation,
+  BoardCardId,
   ChatImageAttachment,
   CommandId,
   EnvironmentId,
@@ -17,6 +20,7 @@ import {
   ScheduledTaskError,
   ScheduledTask,
   RuntimeRequestId,
+  ThreadFolderError,
   ThreadId,
   TurnItemId,
   type OrchestrationV2ServerCommand,
@@ -56,6 +60,9 @@ import * as ProviderRegistry from "../../provider/ProviderRegistry.ts";
 import * as SecretRequests from "../../secrets/SecretRequests.ts";
 import * as RemoteDelegation from "../../peer/RemoteDelegation.ts";
 import * as ScheduledTaskService from "../../scheduledTasks/ScheduledTaskService.ts";
+import * as ThreadFolderService from "../../threadFolders/ThreadFolderService.ts";
+import * as ThreadSideTaskService from "../../threadSideTasks/ThreadSideTaskService.ts";
+import * as BoardServiceModule from "../../board/BoardService.ts";
 import * as ServerSettings from "../../serverSettings.ts";
 import * as McpHttpServer from "../McpHttpServer.ts";
 import * as McpInvocationContext from "../McpInvocationContext.ts";
@@ -86,12 +93,27 @@ const decodeThreadSearchResult = Schema.decodeUnknownEffect(
   ThreadToolkit.tools.t3_thread_search.successSchema,
 );
 
+// Finishing a task reads its checkout; these threads have none, so git is never asked.
+const boardCompletionServices = Layer.mergeAll(
+  Layer.mock(ProjectService.ProjectService)({ getById: () => Effect.succeedNone }),
+  Layer.mock(GitVcsDriver.GitVcsDriver)({}),
+  NodeServices.layer,
+);
+
 const layerThreadToolkit = McpHttpServer.layerThreadToolkit.pipe(
+  Layer.provide(boardCompletionServices),
   Layer.provide(Layer.mock(ThreadSearch.ThreadSearch)({})),
   Layer.provide(Layer.mock(ScheduledTaskService.ScheduledTaskService)({})),
+  Layer.provide(Layer.mock(ThreadFolderService.ThreadFolderService)({})),
+  Layer.provide(Layer.mock(ThreadSideTaskService.ThreadSideTaskService)({})),
+  Layer.provide(Layer.mock(BoardServiceModule.BoardService)({})),
   Layer.provide(Layer.mock(PeerForwarding.PeerForwarding)({})),
   Layer.provide(Layer.mock(PeerLinkRequests.PeerLinkRequests)({})),
   Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
+  // Tool analytics read the registry whenever one is present.
+  Layer.provide(
+    Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
+  ),
 );
 
 const threadId = ThreadId.make("mcp-core-thread");
@@ -145,6 +167,685 @@ it.effect("checks capability through the production registration", () =>
       ),
     ),
   ),
+);
+
+it.effect("files this thread into a folder, needs a target, and refuses read-only clients", () => {
+  const mutations: Array<unknown> = [];
+  return Effect.gen(function* () {
+    const server = yield* McpServer.McpServer;
+    const call = (args: Record<string, unknown>, invocation = scope) =>
+      server
+        .callTool({ name: "t3_thread_folder", arguments: args })
+        .pipe(
+          Effect.provideService(McpInvocationContext.McpInvocationContext, invocation),
+          Effect.provideService(McpSchema.McpServerClient, client),
+        );
+
+    const moved = yield* call({ action: "move", folderId: "folder:reviews" });
+    expect(moved.isError).toBe(false);
+    const created = yield* call({
+      action: "create",
+      name: "Reviews",
+      rule: { branches: ["main"] },
+      autoFile: true,
+    });
+    yield* call({ action: "update", folderId: "folder:reviews", rule: null, autoFile: false });
+    yield* call({ action: "reorder", folderId: "folder:reviews", beforeFolderId: null });
+    expect(
+      declaredFailure(yield* call({ action: "reorder", folderId: "folder:reviews" })),
+    ).toMatchObject({ code: "invalid_request" });
+    expect(created.structuredContent).toMatchObject({
+      folderId: expect.stringMatching(/^folder:/),
+    });
+    expect(declaredFailure(yield* call({ action: "move" }))).toMatchObject({
+      code: "invalid_request",
+    });
+    expect(
+      declaredFailure(yield* call({ action: "update", folderId: "folder:reviews" })),
+    ).toMatchObject({
+      code: "invalid_request",
+    });
+    expect(
+      declaredFailure(yield* call({ action: "delete", folderId: "folder:broken" })),
+    ).toMatchObject({ code: "orchestration_error" });
+    expect(mutations).toEqual([
+      { type: "folder.move", threadIds: [threadId], folderId: "folder:reviews" },
+      {
+        type: "folder.create",
+        folderId: expect.stringMatching(/^folder:/),
+        name: "Reviews",
+        rule: { branches: ["main"] },
+        autoFile: true,
+      },
+      { type: "folder.update", folderId: "folder:reviews", rule: null, autoFile: false },
+      { type: "folder.reorder", folderId: "folder:reviews", beforeFolderId: null },
+    ]);
+
+    const refused = yield* call(
+      { action: "delete", folderId: "folder:reviews" },
+      clientScope("read-only"),
+    );
+    expect(declaredFailure(refused)).toMatchObject({ code: "capability_denied" });
+    expect(
+      declaredFailure(
+        yield* call(
+          { action: "reorder", folderId: "folder:reviews", beforeFolderId: null },
+          clientScope("read-only"),
+        ),
+      ),
+    ).toMatchObject({ code: "capability_denied" });
+    expect(
+      declaredFailure(
+        yield* call(
+          { action: "create", name: "Everything", rule: { branches: ["*"] } },
+          linkedScope,
+        ),
+      ),
+    ).toMatchObject({ code: "capability_denied" });
+    const plain = yield* call({ action: "create", name: "Mine" }, linkedScope);
+    expect(plain.isError).toBe(false);
+    const listed = yield* call({ action: "list" }, clientScope("read-only"));
+    expect(listed.isError).toBe(false);
+    expect(mutations).toHaveLength(5);
+  }).pipe(
+    Effect.provide(
+      McpHttpServer.layerThreadToolkit.pipe(
+        Layer.provide(boardCompletionServices),
+        Layer.provide(Layer.mock(ProviderRegistry.ProviderRegistry)({})),
+        Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+        Layer.provide(NodeCrypto.layer),
+        Layer.provide(McpToolAccessTestkit.liveThreadsLayer),
+        Layer.provide(Layer.mock(ThreadSearch.ThreadSearch)({})),
+        Layer.provide(Layer.mock(ScheduledTaskService.ScheduledTaskService)({})),
+        Layer.provide(Layer.mock(PeerForwarding.PeerForwarding)({})),
+        Layer.provide(Layer.mock(PeerLinkRequests.PeerLinkRequests)({})),
+        Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
+        Layer.provide(Layer.mock(ThreadSideTaskService.ThreadSideTaskService)({})),
+        Layer.provide(Layer.mock(BoardServiceModule.BoardService)({})),
+        Layer.provide(
+          Layer.mock(ThreadFolderService.ThreadFolderService)({
+            list: () => Effect.succeed({ folders: [] }),
+            mutate: (mutation) =>
+              mutation.type === "folder.delete"
+                ? Effect.fail(
+                    new ThreadFolderError({ message: "Could not save.", cause: new Error("disk") }),
+                  )
+                : Effect.sync(() => {
+                    mutations.push(mutation);
+                    return { folders: [] };
+                  }),
+          }),
+        ),
+      ),
+    ),
+  );
+});
+
+const boardCard = (id: string, fields: Partial<BoardCard> = {}): BoardCard => ({
+  id: BoardCardId.make(id),
+  title: id,
+  details: "",
+  column: "todo",
+  projectId: null,
+  dueDate: null,
+  pinned: false,
+  sortOrder: null,
+  threadIds: [],
+  sideTaskId: null,
+  createdAt: "2026-11-01T00:00:00.000Z",
+  updatedAt: "2026-11-01T00:00:00.000Z",
+  completedAt: null,
+  archivedAt: null,
+  parentCardId: null,
+  executor: "agent",
+  acceptance: "",
+  blockedBy: [],
+  summaryHeadline: null,
+  autoAdvance: false,
+  taskWorkspace: "worktree",
+  docPath: null,
+  startDate: null,
+  startedAt: null,
+  draft: false,
+  moduleId: null,
+  originCardId: null,
+  addedByAgent: false,
+  steps: [],
+  homeThreadId: null,
+  partOfCardId: null,
+  pastThreadIds: [],
+  ...fields,
+});
+
+it.effect("lets an agent plan, take, and finish its requirement's tasks on the board", () => {
+  const card = boardCard;
+  let cards: Array<BoardCard> = [
+    card("card:req", { column: "doing", autoAdvance: true }),
+    card("card:design", { parentCardId: BoardCardId.make("card:req"), threadIds: [threadId] }),
+    card("card:build", {
+      parentCardId: BoardCardId.make("card:req"),
+      blockedBy: [BoardCardId.make("card:design")],
+      createdAt: "2026-11-02T00:00:00.000Z",
+    }),
+    card("card:sign-off", {
+      parentCardId: BoardCardId.make("card:req"),
+      executor: "human",
+      createdAt: "2026-11-03T00:00:00.000Z",
+    }),
+    card("card:lone"),
+  ];
+  const calls: Array<unknown> = [];
+  const listed = () =>
+    Effect.succeed({
+      cards,
+      autoFlow: true,
+      docsDir: null,
+      briefEnabled: false,
+      briefTime: null,
+      modules: [],
+    });
+  return Effect.gen(function* () {
+    const server = yield* McpServer.McpServer;
+    const call = (name: string, args: Record<string, unknown>) =>
+      server
+        .callTool({ name, arguments: args })
+        .pipe(
+          Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+          Effect.provideService(McpSchema.McpServerClient, client),
+        );
+
+    // The thread sits on a task, so a plan or a new task lands in that task's requirement.
+    const planned = yield* call("board_propose_plan", {
+      tasks: [
+        { ref: "a", title: "Write tests" },
+        { ref: "b", title: "Docs", waitsOn: ["a"], executor: "human" },
+      ],
+    });
+    expect(planned.structuredContent).toEqual({
+      requirementId: "card:req",
+      draft: false,
+      tasks: [
+        { ref: "a", cardId: "card:new-0" },
+        { ref: "b", cardId: "card:new-1" },
+      ],
+    });
+    const added = yield* call("board_add_task", {
+      title: "Fix the flaky test",
+      blocks: ["card:build"],
+    });
+    expect(added.structuredContent).toEqual({ cardId: "card:new-0", requirementId: "card:req" });
+
+    // Splitting a card with no tasks waits for the user; adding one step makes it a requirement.
+    const split = yield* call("board_propose_plan", {
+      requirementId: "card:lone",
+      tasks: [{ ref: "x", title: "Step" }],
+    });
+    expect(split.structuredContent).toMatchObject({ requirementId: "card:lone", draft: true });
+    // A revision replaces the plan that waits, steps and all.
+    yield* call("board_propose_plan", {
+      requirementId: "card:lone",
+      revise: true,
+      tasks: [
+        {
+          ref: "y",
+          title: "Ship it",
+          steps: [{ text: "Open the PR", doneWhen: "PR is open" }, { text: "Merge" }],
+        },
+      ],
+    });
+    const followUp = yield* call("board_add_task", {
+      requirementId: "card:lone",
+      title: "Then this",
+    });
+    expect(followUp.structuredContent).toEqual({
+      cardId: "card:new-0",
+      requirementId: "card:lone",
+      firstTaskId: "card:first",
+    });
+
+    // With nothing ready for an agent, starting asks for a card.
+    expect(declaredFailure(yield* call("board_start_task", {}))).toMatchObject({
+      code: "invalid_request",
+    });
+
+    const finished = yield* call("board_complete_task", {
+      headline: "Chose the hosted form",
+      did: "Wrote the design.",
+      decisions: [{ decision: "Hosted form", reason: "No card data here" }],
+    });
+    expect(finished.structuredContent).toEqual({
+      cardId: "card:design",
+      ready: [
+        { cardId: "card:build", title: "card:build", executor: "agent" },
+        { cardId: "card:sign-off", title: "card:sign-off", executor: "human" },
+      ],
+      autoAdvance: true,
+    });
+
+    const started = yield* call("board_start_task", {});
+    expect(started.structuredContent).toEqual({
+      cardId: "card:build",
+      title: "card:build",
+      brief: "brief for card:build",
+    });
+    // A requirement is the user's to accept.
+    expect(
+      declaredFailure(
+        yield* call("board_complete_task", { cardId: "card:req", headline: "x", did: "" }),
+      ),
+    ).toMatchObject({ code: "invalid_request" });
+
+    // Steps land on the thread's card; the board keeps whatever the service returns.
+    const steps = [
+      { text: "Read the form", status: "done" },
+      { text: "Wire the button", status: "running" },
+    ];
+    const stepped = yield* call("board_set_steps", { steps });
+    expect(stepped.structuredContent).toEqual({ cardId: "card:design", steps });
+    // Another task's steps are not this thread's to report.
+    expect(
+      declaredFailure(yield* call("board_set_steps", { cardId: "card:build", steps })),
+    ).toMatchObject({ code: "invalid_request" });
+    // Steps are a few stages: a long list still to do goes back to be merged; done ones do not
+    // count, and nothing reaches the board.
+    const many = Array.from({ length: 13 }, (_, index) => ({
+      text: `Action ${index}`,
+      status: "pending",
+    }));
+    expect(declaredFailure(yield* call("board_set_steps", { steps: many }))).toMatchObject({
+      code: "invalid_request",
+    });
+    expect(
+      declaredFailure(
+        yield* call("board_propose_plan", {
+          tasks: [{ ref: "m", title: "Merge", steps: many.map(({ text }) => ({ text })) }],
+        }),
+      ),
+    ).toMatchObject({ code: "invalid_request" });
+    // A live task is changed, not added again under the same name.
+    expect(declaredFailure(yield* call("board_add_task", { title: " card:build " }))).toMatchObject(
+      { code: "invalid_request" },
+    );
+    // Nor does one plan name two tasks alike, or a lone card get a task of its own name.
+    expect(
+      declaredFailure(
+        yield* call("board_propose_plan", {
+          tasks: [
+            { ref: "p", title: "Pair test" },
+            { ref: "q", title: "pair test" },
+          ],
+        }),
+      ),
+    ).toMatchObject({ code: "invalid_request" });
+    expect(
+      declaredFailure(
+        yield* call("board_add_task", { requirementId: "card:lone", title: "card:lone" }),
+      ),
+    ).toMatchObject({ code: "invalid_request" });
+
+    expect(calls).toEqual([
+      {
+        addTasks: "card:req",
+        tasks: [
+          { ref: "a", title: "Write tests" },
+          { ref: "b", title: "Docs", waitsOn: ["a"], executor: "human" },
+        ],
+      },
+      {
+        addTasks: "card:req",
+        tasks: [
+          {
+            title: "Fix the flaky test",
+            details: undefined,
+            acceptance: undefined,
+            executor: undefined,
+            waitsOn: undefined,
+            blocks: ["card:build"],
+          },
+        ],
+      },
+      { addTasks: "card:lone", tasks: [{ ref: "x", title: "Step" }], draft: true, replace: true },
+      {
+        addTasks: "card:lone",
+        tasks: [
+          {
+            ref: "y",
+            title: "Ship it",
+            steps: [{ text: "Open the PR", doneWhen: "PR is open" }, { text: "Merge" }],
+          },
+        ],
+        draft: true,
+        replace: "required",
+      },
+      { upgrade: "card:lone" },
+      {
+        addTasks: "card:lone",
+        tasks: [
+          {
+            title: "Then this",
+            details: undefined,
+            acceptance: undefined,
+            executor: undefined,
+            waitsOn: ["card:first"],
+            blocks: undefined,
+          },
+        ],
+      },
+      {
+        complete: "card:design",
+        author: "agent",
+        threadId,
+        summary: {
+          headline: "Chose the hosted form",
+          did: "Wrote the design.",
+          decisions: [{ decision: "Hosted form", reason: "No card data here" }],
+        },
+      },
+      { startTask: "card:build", threadId },
+      { setSteps: "card:design", steps },
+    ]);
+  }).pipe(
+    Effect.provide(
+      McpHttpServer.layerThreadToolkit.pipe(
+        Layer.provide(boardCompletionServices),
+        Layer.provide(Layer.mock(ProviderRegistry.ProviderRegistry)({})),
+        Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+        Layer.provide(NodeCrypto.layer),
+        Layer.provide(McpToolAccessTestkit.liveThreadsLayer),
+        Layer.provide(Layer.mock(ThreadSearch.ThreadSearch)({})),
+        Layer.provide(Layer.mock(ScheduledTaskService.ScheduledTaskService)({})),
+        Layer.provide(Layer.mock(PeerForwarding.PeerForwarding)({})),
+        Layer.provide(Layer.mock(PeerLinkRequests.PeerLinkRequests)({})),
+        Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
+        Layer.provide(Layer.mock(ThreadSideTaskService.ThreadSideTaskService)({})),
+        Layer.provide(Layer.mock(ThreadFolderService.ThreadFolderService)({})),
+        Layer.provide(
+          Layer.mock(BoardServiceModule.BoardService)({
+            list: listed,
+            claimHome: () => Effect.void,
+            // The planning thread becomes the requirement's own thread.
+            mutate: (mutation) =>
+              Effect.sync(() => {
+                if (mutation.type === "card.update" && mutation.homeThreadId !== undefined) {
+                  cards = cards.map((entry) =>
+                    entry.id === mutation.cardId
+                      ? { ...entry, homeThreadId: mutation.homeThreadId ?? null }
+                      : entry,
+                  );
+                }
+              }).pipe(Effect.andThen(() => listed())),
+            cardForThread: (thread) =>
+              Effect.succeed(cards.find((entry) => entry.threadIds.includes(thread)) ?? null),
+            upgradeToRequirement: (cardId) =>
+              Effect.sync(() => {
+                calls.push({ upgrade: cardId });
+                return BoardCardId.make("card:first");
+              }),
+            addTasks: (input) =>
+              Effect.sync(() => {
+                calls.push({
+                  addTasks: input.requirementId,
+                  tasks: input.tasks,
+                  ...(input.draft === true ? { draft: true } : {}),
+                  ...(input.replaceDrafts === undefined || input.replaceDrafts === false
+                    ? {}
+                    : { replace: input.replaceDrafts }),
+                });
+                return input.tasks.map((_, index) => BoardCardId.make(`card:new-${index}`));
+              }),
+            complete: (input) =>
+              Effect.sync(() => {
+                calls.push({
+                  complete: input.cardId,
+                  author: input.author,
+                  threadId: input.threadId,
+                  summary: input.summary,
+                });
+                cards = cards.map((entry) =>
+                  entry.id === input.cardId ? { ...entry, column: "done" as const } : entry,
+                );
+                return {
+                  cards,
+                  autoFlow: true,
+                  docsDir: null,
+                  briefEnabled: false,
+                  briefTime: null,
+                  modules: [],
+                };
+              }),
+            startTask: (input) =>
+              Effect.sync(() => {
+                calls.push({ startTask: input.cardId, threadId: input.threadId });
+                return {
+                  cards,
+                  autoFlow: true,
+                  docsDir: null,
+                  briefEnabled: false,
+                  briefTime: null,
+                  modules: [],
+                };
+              }),
+            taskPrompt: (cardId) => Effect.succeed(`brief for ${cardId}`),
+            setSteps: (cardId, steps) =>
+              Effect.sync(() => {
+                calls.push({ setSteps: cardId, steps });
+                return steps;
+              }),
+          }),
+        ),
+      ),
+    ),
+  );
+});
+
+it.effect("lets an agent find, change, delete and restore board cards", () => {
+  let cards: Array<BoardCard> = [
+    boardCard("card:req", { column: "doing" }),
+    boardCard("card:design", { parentCardId: BoardCardId.make("card:req"), threadIds: [threadId] }),
+    boardCard("card:build", { parentCardId: BoardCardId.make("card:req") }),
+    boardCard("card:other"),
+  ];
+  const mutations: Array<BoardMutation> = [];
+  const listed = () =>
+    Effect.succeed({
+      cards,
+      autoFlow: true,
+      docsDir: null,
+      briefEnabled: false,
+      briefTime: null,
+      modules: [],
+    });
+  const archived = "2026-12-01T00:00:00.000Z";
+  return Effect.gen(function* () {
+    const server = yield* McpServer.McpServer;
+    const call = (name: string, args: Record<string, unknown>) =>
+      server
+        .callTool({ name, arguments: args })
+        .pipe(
+          Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+          Effect.provideService(McpSchema.McpServerClient, client),
+        );
+
+    const found = yield* call("board_find_cards", { query: "BUILD" });
+    expect(
+      (found.structuredContent as { cards: Array<{ cardId: string }> }).cards.map(
+        (card) => card.cardId,
+      ),
+    ).toEqual(["card:build"]);
+
+    // Without a card id, the thread's own card; waits are added and removed, the rest kept.
+    yield* call("board_update_card", { title: "Design v2", addWaitsOn: ["card:other"] });
+    yield* call("board_update_card", { cardId: "card:build", removeWaitsOn: ["card:none"] });
+
+    // Deleting archives the requirement with its tasks, and restoring brings them back.
+    const deleted = yield* call("board_card_action", { cardId: "card:req", action: "delete" });
+    expect(deleted.structuredContent).toMatchObject({ archived: true, alongWith: 2 });
+    const refused = yield* call("board_delete_permanently", { cardId: "card:other" });
+    expect(refused.isError).toBe(true);
+    const restored = yield* call("board_card_action", { cardId: "card:req", action: "restore" });
+    expect(restored.structuredContent).toMatchObject({ archived: false, alongWith: 2 });
+    yield* call("board_card_action", { cardId: "card:other", action: "delete" });
+    const gone = yield* call("board_delete_permanently", { cardId: "card:other" });
+    expect(gone.structuredContent).toEqual({ cardId: "card:other", deleted: 1 });
+
+    expect(mutations).toEqual([
+      { type: "card.setDeps", cardId: "card:design", blockedBy: ["card:other"] },
+      { type: "card.update", cardId: "card:design", title: "Design v2" },
+      { type: "card.archive", cardId: "card:req" },
+      { type: "card.restore", cardId: "card:req" },
+      { type: "card.archive", cardId: "card:other" },
+      { type: "card.delete", cardId: "card:other" },
+    ]);
+  }).pipe(
+    Effect.provide(
+      McpHttpServer.layerThreadToolkit.pipe(
+        Layer.provide(boardCompletionServices),
+        Layer.provide(Layer.mock(ProviderRegistry.ProviderRegistry)({})),
+        Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+        Layer.provide(NodeCrypto.layer),
+        Layer.provide(McpToolAccessTestkit.liveThreadsLayer),
+        Layer.provide(Layer.mock(ThreadSearch.ThreadSearch)({})),
+        Layer.provide(Layer.mock(ScheduledTaskService.ScheduledTaskService)({})),
+        Layer.provide(Layer.mock(PeerForwarding.PeerForwarding)({})),
+        Layer.provide(Layer.mock(PeerLinkRequests.PeerLinkRequests)({})),
+        Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
+        Layer.provide(Layer.mock(ThreadSideTaskService.ThreadSideTaskService)({})),
+        Layer.provide(Layer.mock(ThreadFolderService.ThreadFolderService)({})),
+        Layer.provide(
+          Layer.mock(BoardServiceModule.BoardService)({
+            list: listed,
+            cardForThread: (thread) =>
+              Effect.succeed(cards.find((entry) => entry.threadIds.includes(thread)) ?? null),
+            mutate: (mutation) =>
+              Effect.sync(() => {
+                mutations.push(mutation);
+                const family = (id: string) => (card: BoardCard) =>
+                  card.id === id || card.parentCardId === id;
+                if (mutation.type === "card.archive") {
+                  cards = cards.map((card) =>
+                    family(mutation.cardId)(card) ? { ...card, archivedAt: archived } : card,
+                  );
+                } else if (mutation.type === "card.restore") {
+                  cards = cards.map((card) =>
+                    family(mutation.cardId)(card) ? { ...card, archivedAt: null } : card,
+                  );
+                } else if (mutation.type === "card.delete") {
+                  cards = cards.filter((card) => !family(mutation.cardId)(card));
+                } else if (mutation.type === "card.setDeps") {
+                  cards = cards.map((card) =>
+                    card.id === mutation.cardId
+                      ? { ...card, blockedBy: [...mutation.blockedBy] }
+                      : card,
+                  );
+                }
+              }).pipe(Effect.andThen(() => listed())),
+          }),
+        ),
+      ),
+    ),
+  );
+});
+
+it.effect(
+  "keeps a side chat to adding tasks, filed after the task its main thread works on",
+  () => {
+    const main = ThreadId.make("mcp-core-main-thread");
+    const cards: Array<BoardCard> = [
+      boardCard("card:req", { column: "doing" }),
+      boardCard("card:design", { parentCardId: BoardCardId.make("card:req"), threadIds: [main] }),
+      boardCard("card:build", {
+        parentCardId: BoardCardId.make("card:req"),
+        blockedBy: [BoardCardId.make("card:design")],
+      }),
+    ];
+    const added: Array<unknown> = [];
+    return Effect.gen(function* () {
+      const server = yield* McpServer.McpServer;
+      const call = (name: string, args: Record<string, unknown>) =>
+        server
+          .callTool({ name, arguments: args })
+          .pipe(
+            Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+            Effect.provideService(McpSchema.McpServerClient, client),
+          );
+      for (const tool of ["board_start_task", "board_complete_task", "board_propose_plan"]) {
+        const args =
+          tool === "board_complete_task"
+            ? { headline: "x", did: "" }
+            : tool === "board_propose_plan"
+              ? { tasks: [{ ref: "a", title: "A" }] }
+              : {};
+        expect(declaredFailure(yield* call(tool, args))).toMatchObject({ code: "invalid_request" });
+      }
+      const result = yield* call("board_add_task", { title: "Handle refunds" });
+      expect(result.structuredContent).toEqual({ cardId: "card:new-0", requirementId: "card:req" });
+      // Found while the main thread worked on the design: the build now waits for it too.
+      expect(added).toEqual([
+        {
+          requirementId: "card:req",
+          addedBy: "agent",
+          originCardId: "card:design",
+          blocks: ["card:build"],
+        },
+      ]);
+    }).pipe(
+      Effect.provide(
+        McpHttpServer.layerThreadToolkit.pipe(
+          Layer.provide(boardCompletionServices),
+          Layer.provide(Layer.mock(ProviderRegistry.ProviderRegistry)({})),
+          Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+          Layer.provide(NodeCrypto.layer),
+          Layer.provide(
+            Layer.mock(ThreadManagement.ThreadManagementService)({
+              getThreadShell: (id) => {
+                const shell = McpToolAccessTestkit.liveThreadShell(id);
+                return Effect.succeed(
+                  id === threadId
+                    ? {
+                        ...shell,
+                        lineage: { ...shell.lineage, parentThreadId: main, sideChat: true },
+                      }
+                    : shell,
+                );
+              },
+            }),
+          ),
+          Layer.provide(Layer.mock(ThreadSearch.ThreadSearch)({})),
+          Layer.provide(Layer.mock(ScheduledTaskService.ScheduledTaskService)({})),
+          Layer.provide(Layer.mock(PeerForwarding.PeerForwarding)({})),
+          Layer.provide(Layer.mock(PeerLinkRequests.PeerLinkRequests)({})),
+          Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
+          Layer.provide(Layer.mock(ThreadSideTaskService.ThreadSideTaskService)({})),
+          Layer.provide(Layer.mock(ThreadFolderService.ThreadFolderService)({})),
+          Layer.provide(
+            Layer.mock(BoardServiceModule.BoardService)({
+              list: () =>
+                Effect.succeed({
+                  cards,
+                  autoFlow: true,
+                  docsDir: null,
+                  briefEnabled: false,
+                  briefTime: null,
+                  modules: [],
+                }),
+              cardForThread: (thread) =>
+                Effect.succeed(cards.find((entry) => entry.threadIds.includes(thread)) ?? null),
+              addTasks: (input) =>
+                Effect.sync(() => {
+                  added.push({
+                    requirementId: input.requirementId,
+                    addedBy: input.addedBy,
+                    originCardId: input.originCardId,
+                    blocks: input.tasks[0]?.blocks,
+                  });
+                  return input.tasks.map((_, index) => BoardCardId.make(`card:new-${index}`));
+                }),
+            }),
+          ),
+        ),
+      ),
+    );
+  },
 );
 
 it.effect("an answered question reports already answered instead of not found", () => {
@@ -416,6 +1117,47 @@ it.effect("returns an HTML render reference that Codex and Claude tool rows both
   ),
 );
 
+it.effect("captures send_to_user results for providers that drop MCP outputs", () =>
+  Effect.gen(function* () {
+    const server = yield* McpServer.McpServer;
+    const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+    const draft = "### Status\n\nAll checks passed.";
+    const result = yield* server
+      .callTool({ name: "send_to_user", arguments: { message: draft } })
+      .pipe(
+        Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+        Effect.provideService(McpSchema.McpServerClient, client),
+      );
+    expect(result.isError).not.toBe(true);
+    expect(yield* mcpSessions.takeToolResult(threadId, "send_to_user", { message: draft })).toEqual(
+      { sentMessage: draft },
+    );
+    expect(yield* mcpSessions.takeToolResult(threadId, "send_to_user", { message: draft })).toBe(
+      undefined,
+    );
+
+    const invalid = yield* server
+      .callTool({ name: "send_to_user", arguments: { message: "" } })
+      .pipe(
+        Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+        Effect.provideService(McpSchema.McpServerClient, client),
+        Effect.flip,
+      );
+    expect(invalid).toMatchObject({ _tag: "InvalidParams" });
+    expect(yield* mcpSessions.takeToolResult(threadId, "send_to_user", { message: "" })).toEqual({
+      isError: true,
+    });
+  }).pipe(
+    Effect.provide(
+      McpHttpServer.layerMessageToolkit.pipe(
+        Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+        Layer.provideMerge(McpProviderSessions.layer),
+        Layer.provide(McpToolAccessTestkit.liveThreadsLayer),
+      ),
+    ),
+  ),
+);
+
 it.effect("records only failed calls of tools that hand off no work", () => {
   // Recording runs detached from the tool response, so the first event is awaited.
   const recorded = Deferred.makeUnsafe<{ event: string; properties: object }>();
@@ -459,9 +1201,7 @@ it.effect("records only failed calls of tools that hand off no work", () => {
             AnalyticsService.AnalyticsService,
             AnalyticsService.AnalyticsService.of({
               record: (event, properties) =>
-                Deferred.succeed(recorded, { event, properties: properties ?? {} }).pipe(
-                  Effect.asVoid,
-                ),
+                Deferred.succeed(recorded, { event, properties: properties ?? {} }),
               flush: Effect.void,
               recordOwners: () => Effect.void,
             }),
@@ -585,7 +1325,7 @@ it.effect("handoff analytics read only the caller's active run and its message",
           Layer.succeed(
             AnalyticsService.AnalyticsService,
             AnalyticsService.AnalyticsService.of({
-              record: () => Deferred.succeed(recorded, undefined).pipe(Effect.asVoid),
+              record: () => Deferred.succeed(recorded, undefined).pipe(Effect.as(true)),
               flush: Effect.void,
               recordOwners: () => Effect.void,
             }),
@@ -728,6 +1468,11 @@ const clientScope = (
   issuedAt: 0,
   capabilities: new Set(["orchestration", "worktree", "pull-requests", "issues"]),
 });
+
+const linkedScope: McpInvocationContext.McpInvocationScope = {
+  ...clientScope("approval-required"),
+  client: { ...clientScope("approval-required").client!, linked: true },
+};
 
 it.effect("a client caller targets any thread within its ceiling and cannot act as a thread", () =>
   Effect.gen(function* () {
@@ -896,8 +1641,13 @@ it.effect("search names the calling thread, so an agent can tell its own match a
   }).pipe(
     Effect.provide(
       McpHttpServer.layerThreadToolkit.pipe(
+        Layer.provide(boardCompletionServices),
+        Layer.provide(Layer.mock(ProviderRegistry.ProviderRegistry)({})),
         Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
         Layer.provide(NodeCrypto.layer),
+        Layer.provide(Layer.mock(ThreadFolderService.ThreadFolderService)({})),
+        Layer.provide(Layer.mock(ThreadSideTaskService.ThreadSideTaskService)({})),
+        Layer.provide(Layer.mock(BoardServiceModule.BoardService)({})),
         Layer.provide(McpToolAccessTestkit.liveThreadsLayer),
         Layer.provide(
           Layer.mock(ThreadSearch.ThreadSearch)({
@@ -992,6 +1742,82 @@ it.effect("a read-only client reads threads and is refused every write before it
   ),
 );
 const dispatched: Array<string> = [];
+
+it.effect("only a full-access client may change a thread's own agent mode", () =>
+  Effect.gen(function* () {
+    const server = yield* McpServer.McpServer;
+    const picks: Array<unknown> = [];
+    const configure = (access: "approval-required" | "full-access", mode: string) =>
+      server
+        .callTool({
+          name: "t3_thread_configure",
+          arguments: {
+            threadId: "agent-thread",
+            modelSelection: {
+              instanceId: "acp-agent",
+              model: "default",
+              options: [{ id: "_t3/session-mode", value: mode }],
+            },
+          },
+        })
+        .pipe(
+          Effect.provideService(McpInvocationContext.McpInvocationContext, clientScope(access)),
+          Effect.provideService(McpSchema.McpServerClient, client),
+          Effect.provideService(
+            ThreadManagement.ThreadManagementService,
+            ThreadManagement.ThreadManagementService.of({
+              getThreadShell: () =>
+                Effect.succeed({
+                  id: ThreadId.make("agent-thread"),
+                  projectId: "project",
+                  runtimeMode: "approval-required",
+                  interactionMode: "default",
+                  deletedAt: null,
+                } as never),
+              getProjectThreadRecords: () =>
+                Effect.succeed({
+                  thread: {
+                    id: ThreadId.make("agent-thread"),
+                    projectId: "project",
+                    providerInstanceId: "acp-agent",
+                    modelSelection: {
+                      instanceId: "acp-agent",
+                      model: "default",
+                      options: [{ id: "_t3/session-mode", value: "ask" }],
+                    },
+                    runtimeMode: "approval-required",
+                    interactionMode: "default",
+                    deletedAt: null,
+                  },
+                } as never),
+              dispatch: (command: { readonly modelSelection?: unknown }) =>
+                Effect.sync(() => {
+                  picks.push(command.modelSelection);
+                  return { sequence: 7 } as never;
+                }),
+            } as never),
+          ),
+        );
+
+    expect(declaredFailure(yield* configure("approval-required", "yolo"))).toMatchObject({
+      code: "runtime_mode_escalation_denied",
+    });
+    expect(picks).toEqual([]);
+
+    // The mode the thread already runs in can be sent again.
+    expect((yield* configure("approval-required", "ask")).isError).toBe(false);
+    expect((yield* configure("full-access", "yolo")).isError).toBe(false);
+    expect(picks).toHaveLength(2);
+  }).pipe(
+    Effect.provide(
+      layerThreadToolkit.pipe(
+        Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+        Layer.provide(NodeCrypto.layer),
+        Layer.provide(Layer.mock(ThreadManagement.ThreadManagementService)({})),
+      ),
+    ),
+  ),
+);
 
 it.effect("hides act-as-caller tools from a client caller", () =>
   Effect.gen(function* () {
@@ -1137,10 +1963,15 @@ it.effect.each([
   }).pipe(
     Effect.provide(
       McpHttpServer.layerThreadToolkit.pipe(
+        Layer.provide(boardCompletionServices),
+        Layer.provide(Layer.mock(ProviderRegistry.ProviderRegistry)({})),
         Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
         Layer.provide(NodeCrypto.layer),
         Layer.provide(Layer.mock(ThreadManagement.ThreadManagementService)({})),
         Layer.provide(Layer.mock(ThreadSearch.ThreadSearch)({})),
+        Layer.provide(Layer.mock(ThreadFolderService.ThreadFolderService)({})),
+        Layer.provide(Layer.mock(ThreadSideTaskService.ThreadSideTaskService)({})),
+        Layer.provide(Layer.mock(BoardServiceModule.BoardService)({})),
         Layer.provide(Layer.mock(PeerForwarding.PeerForwarding)({})),
         Layer.provide(Layer.mock(PeerLinkRequests.PeerLinkRequests)({})),
         Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
@@ -1176,10 +2007,15 @@ it.effect("run_scheduled_task_now reports why a started run failed to dispatch",
   }).pipe(
     Effect.provide(
       McpHttpServer.layerThreadToolkit.pipe(
+        Layer.provide(boardCompletionServices),
+        Layer.provide(Layer.mock(ProviderRegistry.ProviderRegistry)({})),
         Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
         Layer.provide(NodeCrypto.layer),
         Layer.provide(Layer.mock(ThreadManagement.ThreadManagementService)({})),
         Layer.provide(Layer.mock(ThreadSearch.ThreadSearch)({})),
+        Layer.provide(Layer.mock(ThreadFolderService.ThreadFolderService)({})),
+        Layer.provide(Layer.mock(ThreadSideTaskService.ThreadSideTaskService)({})),
+        Layer.provide(Layer.mock(BoardServiceModule.BoardService)({})),
         Layer.provide(Layer.mock(PeerForwarding.PeerForwarding)({})),
         Layer.provide(Layer.mock(PeerLinkRequests.PeerLinkRequests)({})),
         Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
@@ -1299,7 +2135,13 @@ it.effect(
       const result = yield* server
         .callTool({ name: "t3_background_wait", arguments: { taskIds: ["checks"] } })
         .pipe(
-          Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+          Effect.provideService(McpInvocationContext.McpInvocationContext, {
+            ...scope,
+            capabilities: new Set<McpInvocationContext.McpCapability>([
+              "orchestration",
+              "background-wait",
+            ]),
+          }),
           Effect.provideService(McpSchema.McpServerClient, client),
         );
       expect(result.structuredContent).toEqual({ matched: ["checks"], unmatched: [] });

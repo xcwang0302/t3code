@@ -4,6 +4,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
+import type { DesktopUpdateChannel } from "@t3tools/contracts";
 import * as Electron from "electron";
 import { msg } from "gt-i18n";
 
@@ -13,6 +14,7 @@ import * as ElectronDialog from "../electron/ElectronDialog.ts";
 import * as ElectronMenu from "../electron/ElectronMenu.ts";
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 import { applyLanguage, m, onLocaleChange } from "../i18n/messages.ts";
+import * as DesktopLiveBuildUpgrade from "../liveBuild/DesktopLiveBuildUpgrade.ts";
 import * as DesktopClientSettings from "../settings/DesktopClientSettings.ts";
 import * as DesktopUpdates from "../updates/DesktopUpdates.ts";
 import * as DesktopWindow from "./DesktopWindow.ts";
@@ -37,6 +39,7 @@ export class DesktopApplicationMenu extends Context.Service<
 >()("@t3tools/desktop/window/DesktopApplicationMenu") {}
 
 type DesktopApplicationMenuRuntimeServices =
+  | DesktopLiveBuildUpgrade.DesktopLiveBuildUpgrade
   | DesktopUpdates.DesktopUpdates
   | DesktopWindow.DesktopWindow
   | ElectronDialog.ElectronDialog;
@@ -67,6 +70,11 @@ const runMainContentsCommand = Effect.fn("desktop.menu.runMainContentsCommand")(
   const desktopWindow = yield* DesktopWindow.DesktopWindow;
   yield* desktopWindow.runMainContentsCommand(command);
 });
+
+const trackLabel = (channel: DesktopUpdateChannel) =>
+  channel === "nightly"
+    ? m(msg("Nightly", { $context: "release track" }))
+    : m(msg("Stable", { $context: "release track" }));
 
 const checkForUpdatesFromMenu = Effect.gen(function* () {
   const updates = yield* DesktopUpdates.DesktopUpdates;
@@ -134,7 +142,18 @@ const checkForUpdatesFromMenu = Effect.gen(function* () {
       type: "warning",
       title: m(msg("Update check failed")),
       message: m(msg("Could not check for updates.")),
-      detail: updateState.message ?? m(msg("An unknown error occurred. Please try again later.")),
+      detail:
+        updateState.trackMismatch !== undefined
+          ? m(
+              msg(
+                "This {build} build can't update from the {saved} track on its own. Switch the update track back to {build}, or use Review beside Update track to retry the switch to {saved}.",
+              ),
+              {
+                build: trackLabel(updateState.trackMismatch.buildChannel),
+                saved: trackLabel(updateState.channel),
+              },
+            )
+          : (updateState.message ?? m(msg("An unknown error occurred. Please try again later."))),
       buttons: [m(msg("OK"))],
     });
   }
@@ -164,6 +183,57 @@ const handleCheckForUpdatesMenuClick = Effect.gen(function* () {
   yield* checkForUpdatesFromMenu;
 }).pipe(Effect.withSpan("desktop.menu.handleCheckForUpdatesClick"));
 
+const showLiveBuildFailure = Effect.fn("desktop.menu.showLiveBuildFailure")(function* (
+  detail: string | null,
+) {
+  const electronDialog = yield* ElectronDialog.ElectronDialog;
+  yield* electronDialog.showMessageBox({
+    type: "warning",
+    title: m(msg("Upgrade failed")),
+    message: m(msg("The app could not be upgraded from its source checkout.")),
+    detail: detail ?? m(msg("An unknown error occurred. Please try again later.")),
+    buttons: [m(msg("OK"))],
+  });
+});
+
+// The menu still works when a bad build leaves the window blank, so it can build the fix.
+const upgradeFromSourceFromMenu = Effect.gen(function* () {
+  const liveBuild = yield* DesktopLiveBuildUpgrade.DesktopLiveBuildUpgrade;
+  const electronDialog = yield* ElectronDialog.ElectronDialog;
+  const upgraded = yield* liveBuild.upgrade;
+  if (upgraded.outcome === "failed") {
+    yield* showLiveBuildFailure(upgraded.state.message);
+  } else if (upgraded.outcome === "unchanged") {
+    yield* electronDialog.showMessageBox({
+      type: "info",
+      title: m(msg("You're up to date!")),
+      message: m(msg("The app already runs the latest build of its source checkout.")),
+      buttons: [m(msg("OK"))],
+    });
+  } else if (upgraded.outcome === "restart-required") {
+    const { response } = yield* electronDialog.showMessageBox({
+      type: "info",
+      title: m(msg("Backend restart needed")),
+      message: m(msg("The new build changes the backend.")),
+      detail: m(
+        msg("Restart the backend to finish the upgrade. Any running tasks will be interrupted."),
+      ),
+      buttons: [m(msg("Restart Backend")), m(msg("Later"))],
+      defaultId: 0,
+      cancelId: 1,
+    });
+    if (response !== 0) return;
+    const restarted = yield* liveBuild.restart;
+    if (restarted.outcome === "failed") yield* showLiveBuildFailure(restarted.state.message);
+  }
+}).pipe(Effect.withSpan("desktop.menu.upgradeFromSource"));
+
+const useBundledBuildFromMenu = Effect.gen(function* () {
+  const liveBuild = yield* DesktopLiveBuildUpgrade.DesktopLiveBuildUpgrade;
+  const result = yield* liveBuild.useBundled;
+  if (result.outcome === "failed") yield* showLiveBuildFailure(result.state.message);
+}).pipe(Effect.withSpan("desktop.menu.useBundledBuild"));
+
 /** @public */
 export const make = Effect.gen(function* () {
   const electronMenu = yield* ElectronMenu.ElectronMenu;
@@ -173,6 +243,9 @@ export const make = Effect.gen(function* () {
   const context = yield* Effect.context<DesktopApplicationMenuRuntimeServices>();
   const runPromise = Effect.runPromiseWith(context);
   const runFork = Effect.runForkWith(context);
+  const runSync = Effect.runSyncWith(context);
+  const liveBuildAvailable = (yield* (yield* DesktopLiveBuildUpgrade.DesktopLiveBuildUpgrade)
+    .getState).available;
 
   const runMenuEffect = <E>(
     action: string,
@@ -197,13 +270,19 @@ export const make = Effect.gen(function* () {
     const settingsClick = () => {
       runMenuEffect("open-settings", dispatchMenuAction("open-settings"));
     };
-    // Chromium and the renderer already handle this chord; injecting another paste duplicates text.
     const pasteAsTextClick = (
       _item: Electron.MenuItem,
       _window: Electron.BaseWindow | undefined,
       event: Electron.KeyboardEvent,
     ) => {
-      if (event.triggeredByAccelerator === true) return;
+      if (event.triggeredByAccelerator === true) {
+        // Chromium pastes this chord itself except on macOS. Paste synchronously there:
+        // a renderer round trip can land after the terminal's own clipboard read.
+        if (environment.platform === "darwin") {
+          runSync(electronMenu.pasteAndMatchStyle);
+        }
+        return;
+      }
       runMenuEffect("paste-as-text", dispatchMenuAction("paste-as-text"));
     };
     const zoomClick = (direction: DesktopWindow.MainWindowZoomDirection) => () => {
@@ -212,6 +291,19 @@ export const make = Effect.gen(function* () {
     const mainContentsClick = (command: DesktopWindow.MainWindowContentsCommand) => () => {
       runMenuEffect(command, runMainContentsCommand(command));
     };
+    // Only in an app packaged with its source checkout recorded.
+    const liveBuildItems: Electron.MenuItemConstructorOptions[] = liveBuildAvailable
+      ? [
+          {
+            label: m(msg("Upgrade from Source")),
+            click: () => runMenuEffect("upgrade-from-source", upgradeFromSourceFromMenu),
+          },
+          {
+            label: m(msg("Use Bundled Version")),
+            click: () => runMenuEffect("use-bundled-build", useBundledBuildFromMenu),
+          },
+        ]
+      : [];
     const template: Electron.MenuItemConstructorOptions[] = [];
 
     if (environment.platform === "darwin") {
@@ -223,6 +315,7 @@ export const make = Effect.gen(function* () {
             label: m(msg("Check for Updates...")),
             click: checkForUpdatesClick,
           },
+          ...liveBuildItems,
           { type: "separator" },
           {
             label: m(msg("Settings...")),
@@ -400,6 +493,7 @@ export const make = Effect.gen(function* () {
             label: m(msg("Check for Updates...")),
             click: checkForUpdatesClick,
           },
+          ...(environment.platform === "darwin" ? [] : liveBuildItems),
         ],
       },
     );

@@ -1,16 +1,21 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { assert, describe, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 
-import type { DesktopUpdateCheckResult, DesktopUpdateState } from "@t3tools/contracts";
+import type {
+  DesktopLiveBuildState,
+  DesktopUpdateCheckResult,
+  DesktopUpdateState,
+} from "@t3tools/contracts";
 import * as Electron from "electron";
 import { vi } from "vite-plus/test";
 
 vi.mock("electron", () => ({
-  webContents: { getAllWebContents: vi.fn(() => []) },
+  webContents: { getAllWebContents: vi.fn(() => []), getFocusedWebContents: vi.fn() },
 }));
 
 import * as ElectronApp from "../electron/ElectronApp.ts";
@@ -19,6 +24,7 @@ import * as ElectronMenu from "../electron/ElectronMenu.ts";
 import * as DesktopApplicationMenu from "./DesktopApplicationMenu.ts";
 import * as DesktopConfig from "../app/DesktopConfig.ts";
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
+import * as DesktopLiveBuildUpgrade from "../liveBuild/DesktopLiveBuildUpgrade.ts";
 import * as DesktopUpdates from "../updates/DesktopUpdates.ts";
 import { createInitialDesktopUpdateState } from "../updates/updateMachine.ts";
 import * as DesktopWindow from "./DesktopWindow.ts";
@@ -61,6 +67,7 @@ const layerElectronApp = Layer.succeed(ElectronApp.ElectronApp, {
 
 interface MenuServices {
   readonly checkResult?: DesktopUpdateCheckResult;
+  readonly liveBuild?: Partial<DesktopLiveBuildUpgrade.DesktopLiveBuildUpgrade["Service"]>;
   readonly shownMessageBox?: Deferred.Deferred<Electron.MessageBoxOptions>;
 }
 
@@ -114,13 +121,18 @@ const layerDesktopWindow = (selectedAction: Deferred.Deferred<string>) =>
 
 const layerElectronMenu = (
   applicationMenuTemplate: Deferred.Deferred<readonly Electron.MenuItemConstructorOptions[]>,
+  platform: NodeJS.Platform,
 ) =>
-  Layer.succeed(ElectronMenu.ElectronMenu, {
-    setApplicationMenu: (template) =>
-      Deferred.succeed(applicationMenuTemplate, template).pipe(Effect.asVoid),
-    popupTemplate: () => Effect.void,
-    showContextMenu: () => Effect.succeedNone,
-  } satisfies ElectronMenu.ElectronMenu["Service"]);
+  Layer.effect(
+    ElectronMenu.ElectronMenu,
+    ElectronMenu.make.pipe(
+      Effect.map((menu) => ({
+        ...menu,
+        setApplicationMenu: (template: readonly Electron.MenuItemConstructorOptions[]) =>
+          Deferred.succeed(applicationMenuTemplate, template).pipe(Effect.asVoid),
+      })),
+    ),
+  ).pipe(Layer.provide(Layer.succeed(HostProcess.Platform, platform)));
 
 const configureMenu = (
   selectedAction: Deferred.Deferred<string>,
@@ -134,9 +146,15 @@ const configureMenu = (
   }).pipe(
     Effect.provide(
       DesktopApplicationMenu.layer.pipe(
-        Layer.provideMerge(layerElectronMenu(applicationMenuTemplate)),
+        Layer.provideMerge(
+          layerElectronMenu(
+            applicationMenuTemplate,
+            environment.platform ?? environmentInput.platform,
+          ),
+        ),
         Layer.provideMerge(layerDesktopWindow(selectedAction)),
         Layer.provideMerge(layerDesktopUpdates(services)),
+        Layer.provideMerge(DesktopLiveBuildUpgrade.layerTest(services.liveBuild)),
         Layer.provideMerge(layerElectronDialog(services)),
         Layer.provideMerge(layerElectronApp),
         Layer.provideMerge(
@@ -196,32 +214,69 @@ const checkForUpdatesFromMacMenu = (state: Partial<DesktopUpdateState>) =>
     return yield* dialog.value;
   });
 
+const pressPasteAsText = (
+  template: readonly Electron.MenuItemConstructorOptions[],
+): ((focused: object) => void) => {
+  const editMenu = template.find((item) => item.label === "Edit");
+  if (!Array.isArray(editMenu?.submenu)) {
+    throw new Error("Expected Edit menu submenu to be an array.");
+  }
+  const pasteAsTextItem = editMenu.submenu.find((item) => item.label === "Paste as Text");
+  assert.equal(pasteAsTextItem?.accelerator, "CmdOrCtrl+Shift+V");
+  const click = pasteAsTextItem?.click;
+  if (typeof click !== "function") {
+    throw new Error("Expected Paste as Text menu item to have a click handler.");
+  }
+  return (focused) => {
+    using _focused = vi
+      .spyOn(Electron.webContents, "getFocusedWebContents")
+      .mockReturnValue(focused as Electron.WebContents);
+    click({} as Electron.MenuItem, undefined, {
+      triggeredByAccelerator: true,
+    } as unknown as KeyboardEvent);
+  };
+};
+
 describe("DesktopApplicationMenu", () => {
-  it.effect("leaves the accelerator to Chromium instead of injecting a paste", () =>
+  it.effect.each(["linux", "win32"] as const)(
+    "leaves the %s accelerator to Chromium instead of injecting a paste",
+    (platform) =>
+      Effect.gen(function* () {
+        const selectedAction = yield* Deferred.make<string>();
+        const applicationMenuTemplate =
+          yield* Deferred.make<readonly Electron.MenuItemConstructorOptions[]>();
+
+        yield* configureMenu(selectedAction, applicationMenuTemplate, { platform });
+
+        const focused = { isDestroyed: () => false, pasteAndMatchStyle: vi.fn() };
+        pressPasteAsText(yield* Deferred.await(applicationMenuTemplate))(focused);
+        assert.equal(focused.pasteAndMatchStyle.mock.calls.length, 0);
+        assert.isFalse(yield* Deferred.isDone(selectedAction));
+      }),
+  );
+
+  it.effect("pastes natively and synchronously for the macOS accelerator", () =>
     Effect.gen(function* () {
       const selectedAction = yield* Deferred.make<string>();
       const applicationMenuTemplate =
         yield* Deferred.make<readonly Electron.MenuItemConstructorOptions[]>();
 
-      yield* configureMenu(selectedAction, applicationMenuTemplate);
+      yield* configureMenu(selectedAction, applicationMenuTemplate, { platform: "darwin" });
+      const press = pressPasteAsText(yield* Deferred.await(applicationMenuTemplate));
 
-      const template = yield* Deferred.await(applicationMenuTemplate);
-      const editMenu = template.find((item) => item.label === "Edit");
-      if (!Array.isArray(editMenu?.submenu)) {
-        throw new Error("Expected Edit menu submenu to be an array.");
-      }
-      const pasteAsTextItem = editMenu.submenu.find((item) => item.label === "Paste as Text");
-      if (typeof pasteAsTextItem?.click !== "function") {
-        throw new Error("Expected Paste as Text menu item to have a click handler.");
-      }
+      const host = { isDestroyed: () => false, pasteAndMatchStyle: vi.fn() };
+      press(host);
+      assert.equal(host.pasteAndMatchStyle.mock.calls.length, 1);
 
-      pasteAsTextItem.click(
-        {} as Electron.MenuItem,
-        {} as Electron.BrowserWindow,
-        {
-          triggeredByAccelerator: true,
-        } as unknown as KeyboardEvent,
-      );
+      // Electron reports a mounted preview guest as focused while the host's composer has focus.
+      const guest = {
+        isDestroyed: () => false,
+        pasteAndMatchStyle: vi.fn(),
+        hostWebContents: host,
+      };
+      press(guest);
+      assert.equal(host.pasteAndMatchStyle.mock.calls.length, 2);
+      assert.equal(guest.pasteAndMatchStyle.mock.calls.length, 0);
       assert.isFalse(yield* Deferred.isDone(selectedAction));
     }),
   );
@@ -366,6 +421,69 @@ describe("DesktopApplicationMenu", () => {
         downloadPercent: 100,
       });
       assert.include(`${dialog.title ?? ""} ${dialog.message} ${dialog.detail ?? ""}`, "0.1.7");
+    }),
+  );
+
+  it.effect("offers the upgrade from source only in an app that can rebuild itself", () =>
+    Effect.gen(function* () {
+      const appMenuItems = (template: readonly Electron.MenuItemConstructorOptions[]) =>
+        Array.isArray(template[0]?.submenu) ? template[0].submenu : [];
+      const plainTemplate = yield* Deferred.make<readonly Electron.MenuItemConstructorOptions[]>();
+      yield* configureMenu(yield* Deferred.make<string>(), plainTemplate, { platform: "darwin" });
+      assert.isUndefined(
+        appMenuItems(yield* Deferred.await(plainTemplate)).find(
+          (item) => item.label === "Upgrade from Source",
+        ),
+      );
+
+      const state: DesktopLiveBuildState = {
+        available: true,
+        sourceRoot: "/source",
+        status: "restart-required",
+        active: null,
+        pending: null,
+        shellOutdated: false,
+        message: null,
+        upstream: null,
+        behind: null,
+        pullSkipped: null,
+      };
+      const requests: string[] = [];
+      const shownMessageBox = yield* Deferred.make<Electron.MessageBoxOptions>();
+      const template = yield* Deferred.make<readonly Electron.MenuItemConstructorOptions[]>();
+      yield* configureMenu(
+        yield* Deferred.make<string>(),
+        template,
+        { platform: "darwin" },
+        {
+          liveBuild: {
+            getState: Effect.succeed(state),
+            upgrade: Effect.sync(() => {
+              requests.push("upgrade");
+              return { outcome: "restart-required", state };
+            }),
+            restart: Effect.sync(() => {
+              requests.push("restart");
+              return { outcome: "applied", state };
+            }),
+          },
+          shownMessageBox,
+        },
+      );
+      const items = appMenuItems(yield* Deferred.await(template));
+      assert.isDefined(items.find((item) => item.label === "Use Bundled Version"));
+      const upgrade = items.find((item) => item.label === "Upgrade from Source");
+      if (typeof upgrade?.click !== "function") {
+        throw new Error("Expected Upgrade from Source menu item to have a click handler.");
+      }
+
+      // Every stub completes synchronously, so the menu action has finished when click returns.
+      upgrade.click({} as Electron.MenuItem, {} as Electron.BrowserWindow, {} as KeyboardEvent);
+
+      // The dialog stub answers "Later", so the backend and its running tasks are left alone.
+      const dialog = yield* Deferred.await(shownMessageBox);
+      assert.deepEqual(dialog.buttons, ["Restart Backend", "Later"]);
+      assert.deepEqual(requests, ["upgrade"]);
     }),
   );
 

@@ -9,7 +9,11 @@ import type {
 import type * as Effect from "effect/Effect";
 
 import type { TextGenerationPolicy } from "./textGenerationPolicy.ts";
-import type { ThreadTitleForkSource } from "./textGenerationPrompts.ts";
+import type {
+  ChangeProducer,
+  ThreadFolderClassificationOutput,
+  ThreadTitleForkSource,
+} from "./textGenerationPrompts.ts";
 
 export interface CommitMessageGenerationInput {
   cwd: string;
@@ -37,6 +41,7 @@ export interface PrContentGenerationInput {
   diffPatch: string;
   changeRequestTemplate?: string | undefined;
   threadContext?: string | undefined;
+  producedBy?: ReadonlyArray<ChangeProducer> | undefined;
   policy?: TextGenerationPolicy | undefined;
   modelSelection: ModelSelection;
   projectId?: ProjectId | null | undefined;
@@ -61,6 +66,22 @@ export interface BranchNameGenerationResult {
 }
 
 export interface ThreadTitleGenerationInput {
+  /** `examples` are titles of threads people filed there by hand. */
+  folders?:
+    | ReadonlyArray<{
+        readonly id: string;
+        readonly name: string;
+        readonly examples: ReadonlyArray<string>;
+      }>
+    | undefined;
+  folderContext?:
+    | {
+        readonly branch: string | null;
+        readonly worktreeName: string | null;
+        readonly projectName: string;
+        readonly hasPullRequest: boolean;
+      }
+    | undefined;
   linkedContext?: string | undefined;
   cwd: string;
   message: string;
@@ -75,6 +96,7 @@ export interface ThreadTitleGenerationInput {
 
 export interface ThreadTitleGenerationResult {
   title: string;
+  folderId?: string | null | undefined;
   needsRefinement?: boolean | undefined;
 }
 
@@ -86,7 +108,10 @@ export interface ReviewGuideStackLayer {
 }
 
 export interface ReviewGuideGenerationInput {
+  /** A scratch checkout of the pull request's head. */
   cwd: string;
+  /** The project folder the checkout was made from; the user's own relative paths resolve here. */
+  projectCwd: string;
   number: number;
   title: string;
   description: string;
@@ -103,6 +128,26 @@ export type ReviewGuideGenerationResult = Omit<
   PullRequestReviewGuide,
   "headSha" | "generatedAt" | "modelSelection"
 >;
+
+export interface ThreadFolderClassificationInput {
+  cwd: string;
+  folderName: string;
+  /** Titles of threads people filed in this folder by hand. */
+  examples: ReadonlyArray<string>;
+  threads: ReadonlyArray<ThreadFolderSample>;
+  modelSelection: ModelSelection;
+}
+
+export interface ThreadFolderSample {
+  readonly id: string;
+  readonly title: string;
+  readonly branch: string | null;
+  readonly worktreeName: string | null;
+  readonly hasPullRequest: boolean;
+  readonly projectName: string | null;
+}
+
+export type ThreadFolderClassificationResult = typeof ThreadFolderClassificationOutput.Type;
 
 export interface TranscriptionPostProcessingInput {
   cwd: string;
@@ -138,4 +183,8 @@ export interface ProviderTextGeneration {
   readonly generateReviewGuide: (
     input: ReviewGuideGenerationInput,
   ) => Effect.Effect<ReviewGuideGenerationResult, TextGenerationError>;
+
+  readonly classifyThreadFolder: (
+    input: ThreadFolderClassificationInput,
+  ) => Effect.Effect<ThreadFolderClassificationResult, TextGenerationError>;
 }

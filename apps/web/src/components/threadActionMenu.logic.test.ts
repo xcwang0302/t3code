@@ -13,6 +13,7 @@ const baseState: ThreadActionMenuState = {
   canSnoozeNow: true,
   isRegeneratingTitle: false,
   isRunning: false,
+  hasCompletedRun: true,
   supports: {
     settlement: true,
     autoSettleOptOut: true,
@@ -65,6 +66,39 @@ describe("buildThreadActionMenuItems", () => {
     },
   );
 
+  it("offers the split view only when asked, and to read-only clients too", () => {
+    expect(buildThreadActionMenuItems(baseState).some((item) => item.id === "open-in-split")).toBe(
+      false,
+    );
+    const items = buildThreadActionMenuItems({
+      ...baseState,
+      canOperate: false,
+      canOpenInSplit: true,
+    });
+    expect(items[0]).toMatchObject({ id: "open-in-split" });
+    expect(items[0]?.disabled).toBeUndefined();
+  });
+
+  it("places the folder menu after the snooze group and disables it without permission", () => {
+    const folderMenu = {
+      id: "folder" as const,
+      label: "Move to folder",
+      children: [{ id: "folder:new" as const, label: "New folder…" }],
+    };
+    const ids = (canOperate: boolean, menu: typeof folderMenu | null) =>
+      buildThreadActionMenuItems({ ...baseState, canOperate, folderMenu: menu });
+    const items = ids(true, folderMenu).map((item) => item.id);
+    expect(items.slice(items.indexOf("snooze"), items.indexOf("rename") + 1)).toEqual([
+      "snooze",
+      "folder",
+      "rename",
+    ]);
+    expect(ids(true, null).some((item) => item.id === "folder")).toBe(false);
+    const locked = ids(false, folderMenu).find((item) => item.id === "folder");
+    expect(locked?.disabled).toBe(true);
+    expect(locked?.children?.every((child) => child.disabled)).toBe(true);
+  });
+
   it("disables archive and turning into a project while the thread is running", () => {
     const items = buildThreadActionMenuItems({
       ...baseState,
@@ -73,6 +107,14 @@ describe("buildThreadActionMenuItems", () => {
     });
     expect(items.find((item) => item.id === "archive")?.disabled).toBe(true);
     expect(items.find((item) => item.id === "turn-into-project")?.disabled).toBe(true);
+  });
+
+  it.each([
+    ["while the thread is running", { isRunning: true }],
+    ["before any run has completed", { hasCompletedRun: false }],
+  ])("omits mark unread %s", (_, overrides) => {
+    const items = buildThreadActionMenuItems({ ...baseState, ...overrides });
+    expect(items.map((item) => item.id)).not.toContain("mark-unread");
   });
 
   it("disables only rename where no inline title editor exists", () => {

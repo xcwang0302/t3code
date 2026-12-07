@@ -1,4 +1,5 @@
-import { makeThreadShellFixture } from "../../test-fixtures";
+import type { EnvironmentThreadFolder } from "@t3tools/client-runtime/state/thread-folders";
+import { makeRawThreadShell, makeThreadShellFixture } from "../../test-fixtures";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import {
   AuthOrchestrationOperateScope,
@@ -7,6 +8,8 @@ import {
   ProviderInstanceId,
   RunId,
   ThreadId,
+  ThreadFolderId,
+  type ThreadFolderMutation,
   type ThreadTitleRegenerationOutcome,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
@@ -24,6 +27,10 @@ const state = vi.hoisted(() => ({
   onArchivedRefresh: undefined as (() => void) | undefined,
   scopes: new Map<string, Set<string>>(),
   shells: [] as EnvironmentThreadShell[],
+  folders: [] as EnvironmentThreadFolder[],
+  familyThreads: [] as ReturnType<typeof makeRawThreadShell>[],
+  familyReads: [] as string[],
+  folderRequests: [] as { environmentId: string; input: ThreadFolderMutation }[],
   requests: [] as {
     action: string;
     environmentId: string;
@@ -38,9 +45,23 @@ const state = vi.hoisted(() => ({
   heldActions: new Map<string, Promise<void>>(),
 }));
 
+vi.mock("../../state/orchestration", () => ({
+  orchestrationEnvironment: { threadFamily: (value: unknown) => value },
+}));
+vi.mock("@t3tools/client-runtime/state/runtime", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@t3tools/client-runtime/state/runtime")>()),
+  executeAtomQuery: async (_registry: unknown, target: { input: { threadId: string } }) => {
+    state.familyReads.push(target.input.threadId);
+    return { _tag: "Success", value: { threads: state.familyThreads } };
+  },
+}));
+
 vi.mock("react", () => ({
   useCallback: (callback: unknown) => callback,
   useRef: (current: unknown) => ({ current }),
+}));
+vi.mock("../../lib/useStableCallback", () => ({
+  useStableCallback: (callback: unknown) => callback,
 }));
 vi.mock("react-native", () => ({
   Alert: {
@@ -48,6 +69,7 @@ vi.mock("react-native", () => ({
       state.alerts.push({ title, buttons }),
   },
 }));
+vi.mock("expo-crypto", () => ({ randomUUID: () => "uuid" }));
 vi.mock("expo-haptics", () => ({
   impactAsync: async () => {},
   ImpactFeedbackStyle: { Light: "light" },
@@ -66,12 +88,24 @@ vi.mock("../archive/useArchivedThreadSnapshots", () => ({
 vi.mock("../../state/session", () => ({
   readEnvironmentScope: (environmentId: string, scope: string) =>
     state.scopes.get(environmentId)?.has(scope) === true,
+  readEnvironmentScopeDenied: (environmentId: string, scope: string) =>
+    state.scopes.get(environmentId)?.has(scope) !== true,
 }));
 vi.mock("../../state/presentation", () => ({
   connectedEnvironmentIdsAtom: "connected-environments",
 }));
 vi.mock("../../state/server", () => ({
   environmentServerConfigsAtom: "server-configs",
+  serverEnvironment: {
+    mutateThreadFolders: async (request: {
+      environmentId: string;
+      input: ThreadFolderMutation;
+    }) => {
+      state.folderRequests.push(request);
+      return AsyncResult.success(undefined);
+    },
+  },
+  threadFoldersAtom: "thread-folders",
 }));
 vi.mock("../../state/atom-registry", async () => {
   const registry = (await import("effect/reactivity")).AtomRegistry.make();
@@ -80,32 +114,35 @@ vi.mock("../../state/atom-registry", async () => {
       state.dropBusy = value;
     },
     get: (atom: string) =>
-      atom === "connected-environments"
-        ? state.connectedEnvironmentIds
-        : atom === "thread-drop-busy"
-          ? state.dropBusy
-          : atom === "steady-shells-holding"
-            ? state.holdingRows
-            : atom === "thread-shells"
-              ? state.shells
-              : atom === "queued-thread-keys"
-                ? new Set<string>()
-                : new Map(
-                    [...state.scopes.keys()].map((environmentId) => [
-                      environmentId,
-                      {
-                        environment: {
-                          capabilities: {
-                            threadSettlement: true,
-                            threadSnooze: true,
-                            threadPinning: true,
-                            threadPinReorder: true,
-                            threadTitleRegeneration: true,
+      atom === "thread-folders"
+        ? state.folders
+        : atom === "connected-environments"
+          ? state.connectedEnvironmentIds
+          : atom === "thread-drop-busy"
+            ? state.dropBusy
+            : atom === "steady-shells-holding"
+              ? state.holdingRows
+              : atom === "thread-shells"
+                ? state.shells
+                : atom === "queued-thread-keys" || atom === "pending-sync"
+                  ? new Set<string>()
+                  : new Map(
+                      [...state.scopes.keys()].map((environmentId) => [
+                        environmentId,
+                        {
+                          environment: {
+                            capabilities: {
+                              threadFolders: true,
+                              threadSettlement: true,
+                              threadSnooze: true,
+                              threadPinning: true,
+                              threadPinReorder: true,
+                              threadTitleRegeneration: true,
+                            },
                           },
                         },
-                      },
-                    ]),
-                  ),
+                      ]),
+                    ),
   };
   // Real atoms such as composerDraftsAtom go to a real registry; strings are stubbed state.
   return {
@@ -121,6 +158,7 @@ vi.mock("../../state/atom-registry", async () => {
     },
   };
 });
+
 vi.mock("../../state/use-atom-command", () => ({
   useAtomCommand: (command: unknown) => command,
 }));
@@ -145,39 +183,42 @@ vi.mock("../../state/threads", () => ({
   environmentThreadShells: { threadShellsAtom: "thread-shells" },
   steadyNavigationThreadShellsAtom: "thread-shells",
   steadyShellsHoldingAtom: "steady-shells-holding",
-  threadEnvironment: Object.fromEntries(
-    [
-      "archive",
-      "unarchive",
-      "delete",
-      "settle",
-      "unsettle",
-      "snooze",
-      "unsnooze",
-      "pin",
-      "unpin",
-      "reorderPin",
-      "reorderActive",
-      "updateMetadata",
-      "regenerateTitle",
-    ].map((action) => [
-      action,
-      async (request: {
-        environmentId: string;
-        input: { threadId: string; orderKey?: string };
-      }) => {
-        state.requests.push({ action, ...request });
-        await state.heldActions.get(action);
-        if (!state.scopes.get(request.environmentId)?.has(AuthOrchestrationOperateScope)) {
-          return AsyncResult.failure(Cause.fail(new Error("Thread operation denied")));
-        }
-        if (action === state.failedAction)
-          return AsyncResult.failure(Cause.fail(new Error("Server rejected action")));
-        state.afterRequest?.();
-        return AsyncResult.success(action === "regenerateTitle" ? state.titleOutcome : undefined);
-      },
-    ]),
-  ),
+  threadEnvironment: {
+    pendingSyncAtom: () => "pending-sync",
+    ...Object.fromEntries(
+      [
+        "archive",
+        "unarchive",
+        "delete",
+        "settle",
+        "unsettle",
+        "snooze",
+        "unsnooze",
+        "pin",
+        "unpin",
+        "reorderPin",
+        "reorderActive",
+        "updateMetadata",
+        "regenerateTitle",
+      ].map((action) => [
+        action,
+        async (request: {
+          environmentId: string;
+          input: { threadId: string; orderKey?: string };
+        }) => {
+          state.requests.push({ action, ...request });
+          await state.heldActions.get(action);
+          if (!state.scopes.get(request.environmentId)?.has(AuthOrchestrationOperateScope)) {
+            return AsyncResult.failure(Cause.fail(new Error("Thread operation denied")));
+          }
+          if (action === state.failedAction)
+            return AsyncResult.failure(Cause.fail(new Error("Server rejected action")));
+          state.afterRequest?.();
+          return AsyncResult.success(action === "regenerateTitle" ? state.titleOutcome : undefined);
+        },
+      ]),
+    ),
+  },
 }));
 
 import { appAtomRegistry } from "../../state/atom-registry";
@@ -225,6 +266,10 @@ beforeEach(() => {
   ]);
   state.requests = [];
   state.shells = [];
+  state.folders = [];
+  state.familyThreads = [];
+  state.familyReads = [];
+  state.folderRequests = [];
   state.dialogs = [];
   state.alerts = [];
   state.afterRequest = undefined;
@@ -351,37 +396,46 @@ describe("pinned thread operation permissions", () => {
 });
 
 describe("thread reorder connection availability", () => {
-  it.each(["active", "pinned"] as const)(
-    "rejects %s materialization involving a cached capable offline neighbor",
-    async (section) => {
-      const moved = makeThread({
-        pinnedAt: section === "pinned" ? "2026-09-02T00:00:00.000Z" : null,
-      });
-      state.shells = [
-        moved,
-        makeThread({
-          id: ThreadId.make("offline-neighbor"),
-          environmentId: otherEnvironmentId,
-          createdAt: "2026-09-02T00:00:00.000Z",
-          pinnedAt: moved.pinnedAt,
-        }),
-      ];
-      state.scopes.get(otherEnvironmentId)?.add(AuthOrchestrationOperateScope);
-      state.connectedEnvironmentIds = [primaryEnvironmentId];
+  const offlineNeighborCase = (pinnedAt: string | null) => {
+    const moved = makeThread({ pinnedAt });
+    state.shells = [
+      moved,
+      makeThread({
+        id: ThreadId.make("offline-neighbor"),
+        environmentId: otherEnvironmentId,
+        createdAt: "2026-09-02T00:00:00.000Z",
+        pinnedAt,
+      }),
+    ];
+    state.scopes.get(otherEnvironmentId)?.add(AuthOrchestrationOperateScope);
+    state.connectedEnvironmentIds = [primaryEnvironmentId];
+    return moved;
+  };
 
-      const { moveThread } = useThreadListActions();
-      expect(await moveThread(moved, "up")).toBe(false);
-      expect(state.requests).toEqual([]);
+  it("rejects pinned materialization involving a cached capable offline neighbor", async () => {
+    const moved = offlineNeighborCase("2026-09-02T00:00:00.000Z");
 
-      state.connectedEnvironmentIds = [primaryEnvironmentId, otherEnvironmentId];
+    const { moveThread } = useThreadListActions();
+    expect(await moveThread(moved, "up")).toBe(false);
+    expect(state.requests).toEqual([]);
 
-      expect(await moveThread(moved, "up")).toBe(true);
-      expect(state.requests).toHaveLength(2);
-      expect(new Set(state.requests.map(({ environmentId }) => environmentId))).toEqual(
-        new Set([primaryEnvironmentId, otherEnvironmentId]),
-      );
-    },
-  );
+    state.connectedEnvironmentIds = [primaryEnvironmentId, otherEnvironmentId];
+
+    expect(await moveThread(moved, "up")).toBe(true);
+    expect(state.requests).toHaveLength(2);
+    expect(new Set(state.requests.map(({ environmentId }) => environmentId))).toEqual(
+      new Set([primaryEnvironmentId, otherEnvironmentId]),
+    );
+  });
+
+  it("moves an active thread past a cached offline neighbor by writing only itself", async () => {
+    const moved = offlineNeighborCase(null);
+
+    expect(await useThreadListActions().moveThread(moved, "up")).toBe(true);
+    expect(state.requests).toEqual([
+      expect.objectContaining({ action: "reorderActive", environmentId: primaryEnvironmentId }),
+    ]);
+  });
 
   it.each(["active", "pinned"] as const)(
     "uses the latest connection state in a retained %s move callback",
@@ -660,5 +714,103 @@ describe("thread archive guard", () => {
     state.shells = [thread];
     expect(await useThreadListActions().archiveThread(makeThread())).toBe(false);
     expect(state.requests).toEqual([]);
+  });
+});
+
+describe("folder actions", () => {
+  it("unsettles unloaded folder members while leaving active and unrelated threads alone", async () => {
+    const loaded = makeThread({ id: ThreadId.make("loaded"), settledOverride: "settled" });
+    const old = makeRawThreadShell({ id: ThreadId.make("old"), settledOverride: "settled" });
+    const active = makeRawThreadShell({ id: ThreadId.make("active"), settledOverride: "active" });
+    state.shells = [loaded];
+    state.familyThreads = [
+      old,
+      active,
+      makeRawThreadShell({ id: ThreadId.make("unrelated"), settledOverride: "settled" }),
+    ];
+    const folder: EnvironmentThreadFolder = {
+      environmentId: primaryEnvironmentId,
+      id: ThreadFolderId.make("f"),
+      name: "Work",
+      icon: null,
+      rule: null,
+      autoFile: false,
+      ruleSetAt: null,
+      workspaceRoot: null,
+      pinnedAt: null,
+      parentFolderId: null,
+      createdAt: loaded.createdAt,
+      updatedAt: loaded.updatedAt,
+      threadIds: [loaded.id, old.id, active.id, ThreadId.make("archived")],
+    };
+    expect(await useThreadListActions().parkFolder(folder, "unsettle")).toBe(true);
+    expect(state.requests.map(({ action, input }) => [action, input.threadId])).toEqual([
+      ["unsettle", loaded.id],
+      ["unsettle", old.id],
+    ]);
+    expect(state.familyReads).toEqual([old.id, "archived"]);
+
+    state.requests = [];
+    await useThreadListActions().deleteFolder(folder, true);
+    await state.dialogs.at(-1)!.onConfirm();
+    await vi.waitFor(() => expect(state.folderRequests).toHaveLength(1));
+    expect(state.requests.map(({ action, input }) => [action, input.threadId])).toEqual([
+      ["delete", loaded.id],
+      ["delete", old.id],
+      ["delete", active.id],
+    ]);
+  });
+
+  it("reorders only within the folder's environment and rejects moves at the ends", async () => {
+    const folder: EnvironmentThreadFolder = {
+      environmentId: primaryEnvironmentId,
+      id: ThreadFolderId.make("first"),
+      name: "First",
+      icon: null,
+      threadIds: [],
+      rule: { titleKeywords: ["test"] },
+      autoFile: false,
+      ruleSetAt: null,
+      workspaceRoot: null,
+      pinnedAt: null,
+      parentFolderId: null,
+      createdAt: "2026-09-02T00:00:00.000Z",
+      updatedAt: "2026-09-02T00:00:00.000Z",
+    };
+    const second = { ...folder, id: ThreadFolderId.make("second") };
+    const third = { ...folder, id: ThreadFolderId.make("third") };
+    state.folders = [folder, { ...folder, environmentId: otherEnvironmentId }, second, third];
+    const actions = useThreadListActions();
+    const shown = [folder, second, third];
+    expect(await actions.moveFolder(folder, "up", shown)).toBe(false);
+    expect(await actions.moveFolder(third, "down", shown)).toBe(false);
+    expect(await actions.moveFolder(second, "up", shown)).toBe(true);
+    expect(await actions.moveFolder(folder, "down", shown)).toBe(true);
+    expect(await actions.moveFolder(second, "down", shown)).toBe(true);
+    expect(state.folderRequests).toEqual([
+      {
+        environmentId: primaryEnvironmentId,
+        input: { type: "folder.reorder", folderId: second.id, beforeFolderId: folder.id },
+      },
+      {
+        environmentId: primaryEnvironmentId,
+        input: { type: "folder.reorder", folderId: folder.id, beforeFolderId: third.id },
+      },
+      {
+        environmentId: primaryEnvironmentId,
+        input: { type: "folder.reorder", folderId: second.id, beforeFolderId: null },
+      },
+    ]);
+    expect(await actions.setFolderCollect(folder, { by: "topic" })).toBe(true);
+    expect(state.folderRequests.at(-1)?.input).toEqual({
+      type: "folder.update",
+      folderId: folder.id,
+      rule: { smart: true },
+      autoFile: true,
+    });
+    state.scopes.get(primaryEnvironmentId)!.clear();
+    expect(await actions.moveFolder(second, "up", shown)).toBe(false);
+    expect(await actions.setFolderCollect(folder, { by: "topic" })).toBe(false);
+    expect(state.folderRequests).toHaveLength(4);
   });
 });

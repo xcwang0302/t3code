@@ -1,3 +1,16 @@
+import {
+  findThreadFolder,
+  type EnvironmentThreadFolder,
+  type ThreadFolderCollectChoice,
+  threadFolderCollect,
+  threadFolderCollectLabel,
+  threadFolderDestinations,
+} from "@t3tools/client-runtime/state/thread-folders";
+import { useAtomValue } from "@effect/atom-react";
+import { ThreadFolderId } from "@t3tools/contracts";
+import type { ReactNode } from "react";
+import { projectIconColorClassNames } from "../../lib/projectIcon";
+import type { ThreadListV2FolderHeaderListItem } from "./threadListV2";
 import * as Dialog from "../../components/ui/Dialog";
 import type { ThreadRowProviderInstance } from "./thread-provider-instance";
 import {
@@ -11,7 +24,7 @@ import {
 import { RowPressable } from "../../components/ui/RowPressable";
 import { CustomSnoozeSheet } from "./CustomSnoozeSheet";
 import { appAtomRegistry } from "../../state/atom-registry";
-import { threadArrangementOpenAtom } from "../../state/thread-order";
+import { addingRelatedThreadsAtom, threadArrangementOpenAtom } from "../../state/thread-order";
 import { threadEnvironment } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useVisibleSecondClock } from "./use-visible-second-clock";
@@ -38,7 +51,14 @@ import type { MenuAction } from "@react-native-menu/menu";
 import { useNavigation } from "@react-navigation/native";
 import { msg, T, useGT, useMessages } from "gt-react-native";
 import { memo, useCallback, useMemo, useState, type ComponentProps } from "react";
-import { Platform, Pressable, Text as RNText, useWindowDimensions, View } from "react-native";
+import {
+  Platform,
+  Pressable,
+  type PressableProps,
+  Text as RNText,
+  useWindowDimensions,
+  View,
+} from "react-native";
 import type { SwipeableMethods } from "react-native-gesture-handler/ReanimatedSwipeable";
 
 import type { ThreadListProvider } from "../../state/thread-list-environments";
@@ -52,12 +72,12 @@ import {
   ProviderInstanceIcon,
   providerInstanceNameLabel,
 } from "../../components/ProviderIcon";
-import { useNowAfter } from "../../lib/clock";
+import { useNowAfter, useNowMinuteMs } from "../../lib/clock";
 import { cn } from "../../lib/cn";
 import { copyTextWithHaptic } from "../../lib/copyTextWithHaptic";
 import { copyThreadReference } from "../../lib/copyThreadReference";
 import { useUniwindTheme } from "../../lib/useUniwindTheme";
-import { useEnvironmentScope } from "../../state/session";
+import { useEnvironmentScope, useEnvironmentScopeDenied } from "../../state/session";
 import type { PendingNewTask } from "../../state/use-pending-new-tasks";
 import {
   pendingDraftBranchNeedsRefs,
@@ -80,6 +100,8 @@ import {
   THREAD_LIST_V2_SETTLED_PAGE_COUNT,
   resolveThreadListV2SnoozeGateExpiryMs,
   resolveThreadListV2SnoozeMenuSelection,
+  threadListV2ParkedKey,
+  type ThreadListV2FolderTallyStatus,
   resolveThreadListV2SnoozePresets,
   threadHasUnseenCompletion,
   resolveThreadListV2RowStatus,
@@ -148,6 +170,60 @@ const STATUS_LABEL_BY_STATUS: Partial<Record<ThreadListV2Status, StatusLabel>> =
     iconTintClassName: "accent-warning-foreground",
   },
 };
+const FOLDER_TALLY_STYLE: Record<
+  ThreadListV2FolderTallyStatus,
+  {
+    readonly icon: AppSymbolName;
+    readonly className: string;
+    readonly tint: string;
+    readonly label: (count: number) => string;
+  }
+> = {
+  attention: {
+    icon: "exclamationmark.circle",
+    className: "text-warning-foreground",
+    tint: "accent-warning-foreground",
+    label: (count) =>
+      msg("{count} need you", { count, $context: "threads in a folder that need the user" }),
+  },
+  failed: {
+    icon: "exclamationmark.circle",
+    className: "text-danger-foreground",
+    tint: "accent-danger-foreground",
+    label: (count) => msg("{count} failed", { count, $context: "threads in a folder that failed" }),
+  },
+  unread: {
+    icon: "checkmark.circle",
+    className: "text-adaptive-emerald-700-300",
+    tint: "accent-adaptive-emerald-700-300",
+    label: (count) =>
+      msg("{count} done", { count, $context: "threads in a folder that finished, unread" }),
+  },
+  working: {
+    icon: "circle.dashed",
+    className: "text-adaptive-sky-600-400",
+    tint: "accent-adaptive-sky-600-400",
+    label: (count) =>
+      msg("{count} working", { count, $context: "threads in a folder that are running" }),
+  },
+  waiting: {
+    icon: "circle.dashed.inset.filled",
+    className: "text-foreground-muted",
+    tint: "accent-foreground-muted",
+    label: (count) =>
+      msg("{count} waiting", { count, $context: "threads in a folder that are waiting" }),
+  },
+};
+
+/** A short wake time for folder lines: "10:30 AM" today, else "Tue 10:30 AM". */
+function folderWakeLabel(wakeAt: string, nowMs: number): string {
+  const wake = new Date(wakeAt);
+  const time = wake.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+  return wake.toDateString() === new Date(nowMs).toDateString()
+    ? time
+    : `${wake.toLocaleDateString(undefined, { weekday: "short" })} ${time}`;
+}
+
 const DONE_STATUS_LABEL: StatusLabel = {
   label: msg("Done", { $context: "thread status, turn finished" }),
   icon: "checkmark.circle",
@@ -234,8 +310,11 @@ const LEGACY_MENU_ACTIONS: MenuAction[] = [
 
 function ThreadListV2Section(props: {
   readonly label: string;
+  readonly leading?: ReactNode;
   readonly pane?: "screen" | "sidebar";
   readonly tone?: "default" | "snoozed";
+  /** A subfolder's header, one level in under its parent's. */
+  readonly nested?: boolean;
   readonly disclosure?: {
     readonly expanded: boolean;
     readonly disabled?: boolean;
@@ -243,18 +322,25 @@ function ThreadListV2Section(props: {
     readonly accessibilityLabel: string;
     readonly accessibilityHint: string;
   };
+  readonly onLongPress?: PressableProps["onLongPress"];
+  readonly onTouchStart?: PressableProps["onTouchStart"];
+  readonly onPress?: PressableProps["onPress"];
+  readonly trailing?: ReactNode;
 }) {
   const snoozed = props.tone === "snoozed";
   const sidebarPane = props.pane === "sidebar";
   const className = cn(
     "mb-1.5 mt-4 flex-row items-center gap-2.5",
     props.pane === "sidebar" ? "px-3" : "px-5",
+    props.nested && (props.pane === "sidebar" ? "mt-2 pl-7" : "mt-2 pl-10"),
   );
   const content = (
     <>
+      {props.leading}
       <Text
+        numberOfLines={1}
         className={cn(
-          "text-xs font-t3-medium",
+          "shrink text-xs font-t3-medium",
           sidebarPane
             ? "text-drawer-foreground-muted"
             : snoozed
@@ -270,6 +356,7 @@ function ThreadListV2Section(props: {
           snoozed ? "bg-primary/20" : sidebarPane ? "bg-drawer-border" : "bg-border",
         )}
       />
+      {props.trailing}
       {props.disclosure ? (
         <SymbolView
           name="chevron.down"
@@ -299,7 +386,9 @@ function ThreadListV2Section(props: {
       }}
       className={className}
       disabled={props.disclosure.disabled}
-      onPress={props.disclosure.onToggle}
+      onLongPress={props.onLongPress}
+      onTouchStart={props.onTouchStart}
+      onPress={props.onPress ?? props.disclosure.onToggle}
       style={({ pressed }) => ({ opacity: pressed ? 0.6 : 1 })}
     >
       {content}
@@ -323,6 +412,8 @@ type ThreadListV2ShelfHeaderProps = {
   readonly onToggle: () => void;
   readonly pane?: "screen" | "sidebar";
 };
+
+const TRIAGE_MENU_ACTION_IDS = new Set(["settle", "snooze", "unsettle", "unsnooze"]);
 
 const SHELF_COPY = {
   working: {
@@ -367,6 +458,425 @@ function ThreadListV2ShelfHeader(
     />
   );
 }
+
+export const ThreadListV2FolderHeader = memo(function ThreadListV2FolderHeader(props: {
+  readonly item: ThreadListV2FolderHeaderListItem;
+  readonly pane?: "screen" | "sidebar";
+  readonly environmentLabel?: string | null;
+  readonly onToggle: (key: string) => void;
+  readonly onRename: (folder: EnvironmentThreadFolder) => void;
+  readonly onDelete: (folder: EnvironmentThreadFolder, withThreads: boolean) => void;
+  readonly onMove: (
+    folder: EnvironmentThreadFolder,
+    direction: "up" | "down",
+    shown: ReadonlyArray<EnvironmentThreadFolder>,
+  ) => Promise<boolean>;
+  readonly onCollect: (
+    folder: EnvironmentThreadFolder,
+    choice: ThreadFolderCollectChoice,
+  ) => Promise<boolean>;
+  readonly onApplyRule: (folder: EnvironmentThreadFolder) => Promise<boolean>;
+  readonly onPark: (
+    folder: EnvironmentThreadFolder,
+    action: "pin" | "unpin" | "settle" | "unsettle" | "wake" | { readonly snoozedUntil: string },
+  ) => Promise<boolean>;
+  readonly onCreateSubfolder: (parent: EnvironmentThreadFolder) => void;
+  /** Puts the folder inside another top-level folder, or at the top level with null. */
+  readonly onNest: (
+    folder: EnvironmentThreadFolder,
+    parentFolderId: ThreadFolderId | null,
+  ) => Promise<boolean>;
+  readonly snoozePresets: ReadonlyArray<SnoozePresetSetting> | undefined;
+}) {
+  const { item } = props;
+  const gt = useGT();
+  const m = useMessages();
+  const [customSnoozeOpen, setCustomSnoozeOpen] = useState(false);
+  // The menu shows minute-fresh presets and re-reads the clock when one is picked.
+  const nowMinuteMs = useNowMinuteMs();
+  const snoozePresets = resolveThreadListV2SnoozePresets({
+    secondary: item.snoozableCount > 0 ? "snooze" : null,
+    now: new Date(nowMinuteMs).toISOString(),
+    presets: props.snoozePresets,
+  });
+  const folders = item.sectionFolders.filter(
+    (folder) => folder.environmentId === item.environmentId,
+  );
+  const collect = threadFolderCollect(item.folder);
+  const addingRelated = useAtomValue(addingRelatedThreadsAtom).includes(item.folderKey);
+  const choiceActions = (
+    by: "branch" | "worktree",
+    values: ReadonlyArray<string>,
+    format?: (value: string) => string,
+  ) =>
+    values.length === 0
+      ? [
+          {
+            id: `collect:${by}:none`,
+            title: format
+              ? format(gt("None yet", { $context: "no branches or worktrees to offer" }))
+              : gt("None yet", { $context: "no branches or worktrees to offer" }),
+            attributes: { disabled: true },
+          },
+        ]
+      : values.map((value) => ({
+          id: `collect:${by}:${value}`,
+          title: format ? format(value) : value,
+          state: (by === "branch" ? collect.branches : collect.worktrees).includes(value)
+            ? ("on" as const)
+            : ("off" as const),
+        }));
+  const folderIndex = folders.findIndex((folder) => folder.id === item.folder.id);
+  const icon = item.folder.icon;
+  const colors = projectIconColorClassNames(icon && "color" in icon ? icon.color : "blue");
+  return (
+    <>
+      {customSnoozeOpen && (
+        <CustomSnoozeSheet
+          onClose={() => setCustomSnoozeOpen(false)}
+          onSnooze={(snoozedUntil) => void props.onPark(item.folder, { snoozedUntil })}
+        />
+      )}
+      <Menu
+        shouldOpenOnLongPress
+        actions={[
+          item.folder.pinnedAt != null
+            ? { id: "unpin", title: gt("Unpin folder"), image: "pin.slash" }
+            : { id: "pin", title: gt("Pin folder"), image: "pin" },
+          {
+            id: "rename",
+            title: gt("Rename", { $context: "verb, rename a folder" }),
+            image: "square.and.pencil",
+          },
+          ...(item.depth === 0
+            ? [{ id: "new-subfolder", title: gt("New subfolder"), image: "folder.badge.plus" }]
+            : []),
+          {
+            id: "move-to",
+            title: gt("Move to…", { $context: "move a folder into another folder" }),
+            image: "folder",
+            // Full paths; the places it cannot go stay listed but disabled.
+            subactions: [
+              {
+                id: "move-to:top",
+                title: gt("Top level", { $context: "folders not inside another folder" }),
+                state: item.depth === 0 ? ("on" as const) : ("off" as const),
+                ...(item.depth === 0 ? { attributes: { disabled: true } } : {}),
+              },
+              ...item.destinations.map((destination) => ({
+                id: `move-to:${destination.folderId}`,
+                title: destination.path,
+                state: destination.current ? ("on" as const) : ("off" as const),
+                ...(destination.disabled || destination.current
+                  ? { attributes: { disabled: true } }
+                  : {}),
+              })),
+            ],
+          },
+          ...(folderIndex > 0
+            ? [
+                {
+                  id: "move-up",
+                  title: gt("Move up", { $context: "move a folder up the list" }),
+                  image: "arrow.up",
+                },
+              ]
+            : []),
+          ...(folderIndex >= 0 && folderIndex < folders.length - 1
+            ? [
+                {
+                  id: "move-down",
+                  title: gt("Move down", { $context: "move a folder down the list" }),
+                  image: "arrow.down",
+                },
+              ]
+            : []),
+          {
+            id: "collect",
+            title: gt("Collect new threads"),
+            image: "tray.and.arrow.down",
+            subactions: [
+              {
+                id: "collect:off",
+                title: gt("Off", { $context: "folder does not collect new threads" }),
+                state:
+                  !item.folder.autoFile || item.folder.rule === null
+                    ? ("on" as const)
+                    : ("off" as const),
+              },
+              {
+                id: "collect:topic",
+                title: gt("By topic", { $context: "collect threads into a folder" }),
+                state: collect.topic ? ("on" as const) : ("off" as const),
+              },
+              // Android menus nest one level, so branches and worktrees sit inline there.
+              ...(Platform.OS === "android"
+                ? [
+                    ...choiceActions("branch", item.collectChoices.branches, (value) =>
+                      gt("Branch: {value}", { value }),
+                    ),
+                    ...choiceActions("worktree", item.collectChoices.worktrees, (value) =>
+                      gt("Worktree: {value}", { value }),
+                    ),
+                  ]
+                : [
+                    {
+                      id: "collect:branch",
+                      title: threadFolderCollectLabel(
+                        gt("By branch", { $context: "collect threads into a folder" }),
+                        collect.branches,
+                        m,
+                      ),
+                      subactions: choiceActions("branch", item.collectChoices.branches),
+                    },
+                    {
+                      id: "collect:worktree",
+                      title: threadFolderCollectLabel(
+                        gt("By worktree", { $context: "collect threads into a folder" }),
+                        collect.worktrees,
+                        m,
+                      ),
+                      subactions: choiceActions("worktree", item.collectChoices.worktrees),
+                    },
+                  ]),
+              ...(collect.custom
+                ? [
+                    {
+                      id: "collect:custom",
+                      title: gt("Set by an agent", {
+                        $context: "folder collect rule an agent wrote",
+                      }),
+                      state: "on" as const,
+                      attributes: { disabled: true },
+                    },
+                  ]
+                : []),
+            ],
+          },
+          {
+            id: "apply-rule",
+            title: addingRelated ? gt("Adding related threads…") : gt("Add related threads"),
+            image: "folder.badge.plus",
+            ...(addingRelated ? { attributes: { disabled: true } } : {}),
+          },
+          ...(item.snoozableCount > 0
+            ? [
+                {
+                  id: "snooze",
+                  title: gt("Snooze folder ({count})", { count: item.snoozableCount }),
+                  image: "clock",
+                  subactions: [
+                    ...snoozePresets.map((preset) => ({
+                      id: `snooze:${preset.id}`,
+                      title: preset.label,
+                      subtitle: preset.whenLabel,
+                    })),
+                    {
+                      id: "snooze:custom",
+                      title: gt("Custom…", { $context: "custom snooze time" }),
+                    },
+                  ],
+                },
+              ]
+            : item.snoozedCount > 0
+              ? [
+                  {
+                    id: "wake",
+                    title: gt("Wake folder ({count})", { count: item.snoozedCount }),
+                    image: "alarm",
+                  },
+                ]
+              : []),
+          item.allSettled
+            ? { id: "unsettle", title: gt("Un-settle folder"), image: "arrow.uturn.backward" }
+            : { id: "settle", title: gt("Settle folder"), image: "checkmark.circle" },
+          {
+            id: "delete-menu",
+            title: gt("Delete folder"),
+            image: "trash",
+            attributes: { destructive: true },
+            subactions: [
+              { id: "delete", title: gt("Keep its threads") },
+              {
+                id: "delete-threads",
+                title: gt("Delete its threads too ({count})", { count: item.count }),
+                attributes: { destructive: true, ...(item.count === 0 ? { disabled: true } : {}) },
+              },
+            ],
+          },
+        ]}
+        onPressAction={({ nativeEvent }) => {
+          if (nativeEvent.event === "rename") props.onRename(item.folder);
+          if (nativeEvent.event === "new-subfolder") props.onCreateSubfolder(item.folder);
+          if (nativeEvent.event.startsWith("move-to:")) {
+            const target = nativeEvent.event.slice("move-to:".length);
+            void props.onNest(item.folder, target === "top" ? null : ThreadFolderId.make(target));
+            return;
+          }
+          if (nativeEvent.event === "delete") props.onDelete(item.folder, false);
+          if (nativeEvent.event === "delete-threads") props.onDelete(item.folder, true);
+          if (nativeEvent.event === "move-up") void props.onMove(item.folder, "up", folders);
+          if (nativeEvent.event === "move-down") void props.onMove(item.folder, "down", folders);
+          if (nativeEvent.event === "apply-rule") void props.onApplyRule(item.folder);
+          const [, by, ...value] = nativeEvent.event.split(":");
+          if (nativeEvent.event.startsWith("collect:")) {
+            if (by === "off" || by === "topic") void props.onCollect(item.folder, { by });
+            if ((by === "branch" || by === "worktree") && value.length > 0)
+              void props.onCollect(item.folder, { by, value: value.join(":") });
+          }
+          if (nativeEvent.event === "pin") void props.onPark(item.folder, "pin");
+          if (nativeEvent.event === "unpin") void props.onPark(item.folder, "unpin");
+          if (nativeEvent.event === "settle") void props.onPark(item.folder, "settle");
+          if (nativeEvent.event === "unsettle") void props.onPark(item.folder, "unsettle");
+          if (nativeEvent.event === "wake") void props.onPark(item.folder, "wake");
+          if (nativeEvent.event === "snooze:custom") {
+            setCustomSnoozeOpen(true);
+            return;
+          }
+          const snoozeSelection = resolveThreadListV2SnoozeMenuSelection({
+            event: nativeEvent.event,
+            displayedPresets: snoozePresets,
+            now: new Date(),
+            presets: props.snoozePresets,
+          });
+          if (snoozeSelection._tag === "selected") {
+            void props.onPark(item.folder, { snoozedUntil: snoozeSelection.preset.snoozedUntil });
+          } else if (snoozeSelection._tag === "expired") {
+            Dialog.alert(
+              gt("Could not snooze folder"),
+              gt("That snooze time has passed. Choose another time."),
+            );
+          }
+        }}
+      >
+        <ThreadListV2Section
+          pane={props.pane}
+          nested={item.depth === 1}
+          label={`${item.folder.name}${props.environmentLabel ? " · " + props.environmentLabel : ""}`}
+          onPress={() => props.onToggle(item.folderKey)}
+          trailing={
+            <View className="flex-row items-center gap-2">
+              {item.tally.map((entry) => {
+                const style = FOLDER_TALLY_STYLE[entry.status];
+                return (
+                  <View key={entry.status} className="flex-row items-center gap-0.5">
+                    <SymbolView name={style.icon} size={11} tintColorClassName={style.tint} />
+                    <Text className={cn("text-xs font-t3-medium", style.className)}>
+                      {entry.count}
+                    </Text>
+                  </View>
+                );
+              })}
+              {item.placement === "snoozed" && item.nextWakeAt !== null ? (
+                <Text className="text-xs text-foreground-muted">
+                  {folderWakeLabel(item.nextWakeAt, nowMinuteMs)}
+                </Text>
+              ) : null}
+              {item.hiddenCount > 0 ? (
+                <Text className="text-xs text-foreground-muted">{item.hiddenCount}</Text>
+              ) : null}
+            </View>
+          }
+          leading={
+            <View
+              className={cn("h-7 w-7 items-center justify-center rounded-lg", colors.background)}
+            >
+              {icon ? (
+                <ProjectFavicon
+                  environmentId={item.environmentId}
+                  projectTitle={item.folder.name}
+                  projectIcon={icon}
+                  size={18}
+                />
+              ) : (
+                <SymbolView name="folder" size={16} tintColorClassName={colors.tint} />
+              )}
+              {item.folder.pinnedAt != null ? (
+                <View className="absolute -right-1 -top-1">
+                  <SymbolView name="pin" size={9} tintColorClassName="accent-foreground-muted" />
+                </View>
+              ) : null}
+            </View>
+          }
+          disclosure={{
+            expanded: item.expanded,
+            disabled: item.disabled,
+            onToggle: () => props.onToggle(item.folderKey),
+            accessibilityLabel: [
+              item.folder.pinnedAt != null
+                ? gt(
+                    "{name}, pinned, {count, plural, one {{count} thread} other {{count} threads}}",
+                    { name: item.folder.name, count: item.count },
+                  )
+                : gt("{name}, {count, plural, one {{count} thread} other {{count} threads}}", {
+                    name: item.folder.name,
+                    count: item.count,
+                  }),
+              ...item.tally.map((entry) => m(FOLDER_TALLY_STYLE[entry.status].label(entry.count))),
+              ...(item.placement === "snoozed" && item.nextWakeAt !== null
+                ? [gt("wakes {time}", { time: folderWakeLabel(item.nextWakeAt, nowMinuteMs) })]
+                : []),
+            ].join(", "),
+            accessibilityHint: item.expanded ? gt("Collapse folder.") : gt("Expand folder."),
+          }}
+        />
+      </Menu>
+    </>
+  );
+});
+
+/** An open folder's snoozed and settled members, folded into one line until pressed. */
+export const ThreadListV2FolderParkedRow = memo(function ThreadListV2FolderParkedRow(props: {
+  readonly item: ThreadListV2FolderHeaderListItem;
+  readonly pane?: "screen" | "sidebar";
+  readonly onToggle: (key: string) => void;
+}) {
+  const parked = props.item.parked;
+  const nowMinuteMs = useNowMinuteMs();
+  const { fontScale } = useWindowDimensions();
+  const titleTypography = useScaledTextRole("body");
+  if (parked === null) return null;
+  const label = [
+    ...(parked.snoozedCount > 0 ? [`${parked.snoozedCount} snoozed`] : []),
+    ...(parked.snoozedCount > 0 && props.item.nextWakeAt !== null
+      ? [folderWakeLabel(props.item.nextWakeAt, nowMinuteMs)]
+      : []),
+    ...(parked.settledCount > 0 ? [`${parked.settledCount} settled`] : []),
+  ].join(" · ");
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityState={{ expanded: parked.expanded }}
+      accessibilityLabel={label}
+      onPress={() => props.onToggle(threadListV2ParkedKey(props.item.folderKey))}
+      className={cn(
+        THREAD_LIST_V2_ROW_CONTENT_CLASS_NAME,
+        "flex-row items-center gap-2 py-2",
+        props.pane === "sidebar" && "px-3",
+      )}
+      style={({ pressed }) => ({ opacity: pressed ? 0.6 : 1 })}
+    >
+      <View className="items-center" style={{ width: titleTypography.fontSize * 1.25 * fontScale }}>
+        <SymbolView
+          name={parked.snoozedCount > 0 ? "clock" : "checkmark"}
+          size={11}
+          tintColorClassName="accent-foreground-muted"
+        />
+      </View>
+      <Text numberOfLines={1} className="shrink text-xs text-foreground-muted">
+        {label}
+      </Text>
+      <View className="flex-1" />
+      <SymbolView
+        name="chevron.down"
+        size={10}
+        tintColorClassName="accent-foreground-muted"
+        type="monochrome"
+        style={{ transform: [{ rotate: parked.expanded ? "180deg" : "-90deg" }] }}
+      />
+    </Pressable>
+  );
+});
 
 export const ThreadListV2WorkingShelfHeader = memo(function ThreadListV2WorkingShelfHeader(
   props: ThreadListV2ShelfHeaderProps,
@@ -784,6 +1294,13 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
   readonly pinningSupported: boolean;
   readonly autoSettleOptOutSupported: boolean;
   readonly titleRegenerationSupported: boolean;
+  readonly folders?: ReadonlyArray<EnvironmentThreadFolder>;
+  readonly foldersSupported?: boolean;
+  readonly onMoveThreadToFolder?: (
+    thread: EnvironmentThreadShell,
+    folderId: ThreadFolderId | null,
+  ) => void;
+  readonly onCreateFolder?: (thread: EnvironmentThreadShell) => void;
   readonly reorderSupported?: boolean;
   readonly onMoveThread?: (
     thread: EnvironmentThreadShell,
@@ -815,6 +1332,8 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
     thread,
     variant,
     onSelectThread,
+    onCreateFolder,
+    onMoveThreadToFolder,
     onOpenThreadPullRequests,
     onDeleteThread,
     onRenameThread,
@@ -884,9 +1403,13 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
     label: statusEntry.label === null ? null : m(statusEntry.label),
   };
   const recede = shouldRecedeThreadRow({ status, selected });
+  const pendingSync = useAtomValue(
+    threadEnvironment.pendingSyncAtom(thread.environmentId),
+    (threads) => threads.has(thread.id),
+  );
   const isRegeneratingTitle = thread.titleRegeneration != null;
   // List items keep marked text so they stay the same objects across a language switch.
-  const timeLabel = props.timeLabel && m(props.timeLabel);
+  const timeLabel = pendingSync ? gt("Waiting to sync") : props.timeLabel && m(props.timeLabel);
   const snoozeWakeLabelText =
     props.snoozeWakeLabelText === undefined ? undefined : m(props.snoozeWakeLabelText);
   const rowAccessibilityLabel = threadListV2RowAccessibilityLabel(
@@ -902,7 +1425,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
             ? gt("Waiting", { $context: "thread status" })
             : gt("Working", { $context: "thread status" }))),
       timeLabel,
-      snoozeWakeLabel: snoozedRow ? snoozeWakeLabelText : undefined,
+      snoozeWakeLabel: snoozedRow && !pendingSync ? snoozeWakeLabelText : undefined,
       providerNameLabel,
       hasQueuedMessages: props.hasQueuedMessages === true,
       regeneratingTitle: isRegeneratingTitle,
@@ -931,6 +1454,10 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
   const handleDelete = useCallback(() => onDeleteThread(thread), [onDeleteThread, thread]);
   const handleRename = useCallback(() => onRenameThread(thread), [onRenameThread, thread]);
   const canOperateThread = useEnvironmentScope(thread.environmentId, AuthOrchestrationOperateScope);
+  // Until the host answers, only settle, snooze and their undo are offered: they can queue.
+  const triageOnly =
+    !useEnvironmentScopeDenied(thread.environmentId, AuthOrchestrationOperateScope) &&
+    !canOperateThread;
   const canShareWithGuest = useCanShareWithGuest(thread.environmentId);
   const navigation = useNavigation();
   const handleRegenerateTitle = useCallback(
@@ -998,6 +1525,29 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
     ],
     [gt, snoozePresets],
   );
+  const folderMenuItems: MenuAction[] = props.foldersSupported
+    ? [
+        {
+          id: "folder",
+          title: gt("Move to folder"),
+          image: "folder",
+          subactions: [
+            // The same places a folder's "Move to…" lists: screen order, full paths.
+            ...threadFolderDestinations(props.folders ?? [], { thread }).map(
+              (destination): MenuAction => ({
+                id: `folder:${destination.folder.id}`,
+                title: destination.path,
+                state: destination.current ? "on" : "off",
+              }),
+            ),
+            { id: "folder:new", title: gt("New folder…") },
+            ...(findThreadFolder(props.folders ?? [], thread)
+              ? [{ id: "folder:none", title: gt("Remove from folder") }]
+              : []),
+          ],
+        },
+      ]
+    : [];
   const reorderMenuItems = useMemo<MenuAction[]>(
     () =>
       props.reorderSupported === true
@@ -1074,7 +1624,9 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
         },
         m,
       ),
-      { id: "mark-unread", title: gt("Mark unread"), image: "envelope.badge" },
+      ...(thread.latestRun?.completedAt != null && threadCanArchive(thread.runtime)
+        ? [{ id: "mark-unread", title: gt("Mark unread"), image: "envelope.badge" }]
+        : []),
       ...(canTurnIntoProject
         ? [
             {
@@ -1091,6 +1643,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
       gt,
       m,
       props.titleRegenerationSupported,
+      thread.latestRun,
       thread.runtime,
       isRegeneratingTitle,
     ],
@@ -1122,6 +1675,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
           reorder: [],
           pin: [],
           secondary: [
+            ...folderMenuItems,
             ...titleMenuItems,
             ...autoSettleMenuItems,
             localized(LEGACY_MENU_ACTIONS[0]!),
@@ -1138,7 +1692,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
           direct: [...direct, localized(LEGACY_MENU_ACTIONS[0]!)],
           reorder: reorderMenuItems,
           pin: pinMenuItems,
-          secondary: [...titleMenuItems, localized(LEGACY_MENU_ACTIONS[1]!)],
+          secondary: [...folderMenuItems, ...titleMenuItems, localized(LEGACY_MENU_ACTIONS[1]!)],
         },
         m,
       );
@@ -1153,6 +1707,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
           ),
           pin: pinMenuItems,
           secondary: [
+            ...folderMenuItems,
             ...titleMenuItems,
             ...autoSettleMenuItems,
             localized(LEGACY_MENU_ACTIONS[0]!),
@@ -1182,6 +1737,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
         reorder: reorderMenuItems,
         pin: pinMenuItems,
         secondary: [
+          ...folderMenuItems,
           ...titleMenuItems,
           ...autoSettleMenuItems,
           localized(LEGACY_MENU_ACTIONS[0]!),
@@ -1192,6 +1748,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
     );
   }, [
     autoSettleMenuItems,
+    folderMenuItems,
     canShareWithGuest,
     canUnsettle,
     pinMenuItems,
@@ -1207,6 +1764,14 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
   ]);
   const handleMenuAction = useCallback(
     ({ nativeEvent }: { readonly nativeEvent: { readonly event: string } }) => {
+      if (nativeEvent.event === "folder:new") onCreateFolder?.(thread);
+      else if (nativeEvent.event.startsWith("folder:"))
+        onMoveThreadToFolder?.(
+          thread,
+          nativeEvent.event === "folder:none"
+            ? null
+            : ThreadFolderId.make(nativeEvent.event.slice(7)),
+        );
       if (nativeEvent.event === "new-thread-on-branch") onNewThreadOnBranch(thread);
       if (nativeEvent.event === "settle") handleSettle();
       if (nativeEvent.event === "unsettle") handleUnsettle();
@@ -1272,6 +1837,8 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
       gt,
       m,
       onNewThreadOnBranch,
+      onCreateFolder,
+      onMoveThreadToFolder,
       thread,
       navigation,
       handleArchive,
@@ -1357,7 +1924,9 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
         : null,
     [gt, handleMenuAction, snoozePresetActions, swipeActions.secondary, thread.title],
   );
-  const swipeAccessibilityHint = !canOperateThread
+  const canSwipe =
+    canOperateThread || (triageOnly && TRIAGE_MENU_ACTION_IDS.has(swipeActions.primary));
+  const swipeAccessibilityHint = !canSwipe
     ? gt("Opens the thread")
     : secondaryAction === null
       ? primaryAction.swipeHint
@@ -1747,13 +2316,15 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
             )}
             style={{ fontFamily: MONO_FONT }}
           >
-            {snoozedRow && snoozeWakeLabelText !== undefined ? snoozeWakeLabelText : timeLabel}
+            {!pendingSync && snoozedRow && snoozeWakeLabelText !== undefined
+              ? snoozeWakeLabelText
+              : timeLabel}
           </Text>
         </View>
       </RowPressable>
     );
 
-  if (!canOperateThread)
+  if (!canSwipe)
     return <View style={rowAppearance.swipeContainerStyle}>{rowContent(() => {})}</View>;
 
   return (
@@ -1783,7 +2354,11 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
         {(close) => (
           <Menu
             accessibilityLabel={rowAccessibilityLabel}
-            actions={menuActions}
+            actions={
+              triageOnly
+                ? menuActions.filter((action) => TRIAGE_MENU_ACTION_IDS.has(action.id ?? ""))
+                : menuActions
+            }
             onPressAction={handleMenuAction}
             shouldOpenOnLongPress
           >

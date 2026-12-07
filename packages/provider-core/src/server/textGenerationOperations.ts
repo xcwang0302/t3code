@@ -5,12 +5,13 @@ import { type ChatAttachment, type ModelSelection, TextGenerationError } from "@
 import { formatGeneratedBranchName, sanitizeFeatureBranchName } from "@t3tools/shared/git";
 import { extractJsonObject } from "@t3tools/shared/schemaJson";
 
-import type { ProviderTextGeneration } from "./textGeneration.ts";
+import type { ProviderTextGeneration, ThreadTitleGenerationInput } from "./textGeneration.ts";
 import {
   buildBranchNamePrompt,
   buildCommitMessagePrompt,
   buildPrContentPrompt,
   buildReviewGuidePrompt,
+  buildThreadFolderClassificationPrompt,
   buildThreadTitlePrompt,
 } from "./textGenerationPrompts.ts";
 import {
@@ -31,7 +32,13 @@ export interface Request<S extends Schema.Top> {
   readonly modelSelection: ModelSelection;
   readonly attachments?: ReadonlyArray<ChatAttachment> | undefined;
   /** Investigate cwd with read-only tools across turns; fail if the runner cannot guarantee read-only access. */
-  readonly investigate?: { readonly timeoutMs: number } | undefined;
+  readonly investigate?:
+    | {
+        readonly timeoutMs: number;
+        /** cwd holds the content under review; paths the user configured resolve here instead. */
+        readonly projectCwd: string;
+      }
+    | undefined;
 }
 
 const INVESTIGATION_TIMEOUT_MS = 15 * 60_000;
@@ -71,6 +78,17 @@ export const decodeJsonReply = <S extends Schema.Top>(
   );
 };
 
+/** The model's folder pick, kept only when it names one of the offered candidates. */
+export function validFolderPick(
+  input: Pick<ThreadTitleGenerationInput, "folders">,
+  generated: object,
+): { readonly folderId?: string } {
+  return "folderId" in generated &&
+    typeof generated.folderId === "string" &&
+    input.folders?.some((folder) => folder.id === generated.folderId)
+    ? { folderId: generated.folderId }
+    : {};
+}
 export const generatedThreadTitle = (raw: string) => {
   const title = sanitizeThreadTitle(raw);
   // Some models echo the output schema's key instead of a title.
@@ -125,6 +143,7 @@ export function fromRunner(name: string, run: Runner): ProviderTextGeneration {
         policy: input.policy,
         changeRequestTemplate: input.changeRequestTemplate,
         threadContext: input.threadContext,
+        producedBy: input.producedBy,
       }),
     });
     return { title: sanitizePrTitle(generated.title), body: generated.body.trim() };
@@ -156,6 +175,8 @@ export function fromRunner(name: string, run: Runner): ProviderTextGeneration {
       modelSelection: input.modelSelection,
       attachments: input.attachments,
       ...buildThreadTitlePrompt({
+        folders: input.folders,
+        folderContext: input.folderContext,
         message: input.message,
         projectTitle: input.projectTitle,
         previousTitle: input.previousTitle,
@@ -167,6 +188,7 @@ export function fromRunner(name: string, run: Runner): ProviderTextGeneration {
     });
     return {
       title: yield* generatedThreadTitle(generated.title),
+      ...validFolderPick(input, generated),
       ...(generated.needsRefinement ? { needsRefinement: true } : {}),
     };
   });
@@ -189,8 +211,19 @@ export function fromRunner(name: string, run: Runner): ProviderTextGeneration {
       operation: "generateReviewGuide",
       cwd: input.cwd,
       modelSelection: input.modelSelection,
-      investigate: { timeoutMs: INVESTIGATION_TIMEOUT_MS },
+      investigate: { timeoutMs: INVESTIGATION_TIMEOUT_MS, projectCwd: input.projectCwd },
       ...buildReviewGuidePrompt(input),
+    });
+  });
+
+  const classifyThreadFolder: ProviderTextGeneration["classifyThreadFolder"] = Effect.fn(
+    `${name}.classifyThreadFolder`,
+  )(function* (input) {
+    return yield* run({
+      operation: "classifyThreadFolder",
+      cwd: input.cwd,
+      modelSelection: input.modelSelection,
+      ...buildThreadFolderClassificationPrompt(input),
     });
   });
 
@@ -200,6 +233,7 @@ export function fromRunner(name: string, run: Runner): ProviderTextGeneration {
     generateBranchName,
     generateThreadTitle,
     generateReviewGuide,
+    classifyThreadFolder,
     generateTranscriptionPostProcessing,
   } satisfies ProviderTextGeneration;
 }

@@ -93,6 +93,16 @@ export function HomeRouteScreen() {
   };
 
   const {
+    moveThreadToFolder,
+    createFolder,
+    renameFolder,
+    deleteFolder,
+    moveFolder,
+    createSubfolder,
+    nestFolder,
+    setFolderCollect,
+    applyFolderRule,
+    parkFolder,
     archiveThread,
     confirmDeleteThread,
     settleThread,
@@ -201,6 +211,16 @@ export function HomeRouteScreen() {
           onPinThread={pinThread}
           onUnpinThread={unpinThread}
           onSetThreadAutoSettle={setThreadAutoSettle}
+          onMoveThreadToFolder={moveThreadToFolder}
+          onCreateFolder={createFolder}
+          onMoveFolder={moveFolder}
+          onCreateSubfolder={createSubfolder}
+          onNestFolder={nestFolder}
+          onFolderCollect={setFolderCollect}
+          onApplyFolderRule={applyFolderRule}
+          onParkFolder={parkFolder}
+          onRenameFolder={renameFolder}
+          onDeleteFolder={deleteFolder}
           onMoveThread={moveThread}
           onRenameThread={renameThread}
           onRegenerateThreadTitle={regenerateThreadTitle}

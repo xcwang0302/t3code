@@ -1,4 +1,5 @@
 import * as Schema from "effect/Schema";
+import type { DatabaseMigrationProgress } from "./server.ts";
 import type { PreviewCaptureFailureEncoded } from "./previewCapture.ts";
 
 import { SnapShotSource } from "./chatAttachment.ts";
@@ -29,6 +30,8 @@ export interface ContextMenuItem<T extends string = string> {
   disabled?: boolean;
   header?: boolean;
   icon?: string;
+  /** PNG data URL; takes precedence over `icon`. */
+  iconImage?: string;
   separatorBefore?: boolean;
   checked?: boolean;
   children?: readonly ContextMenuItem<T>[];
@@ -46,6 +49,7 @@ export interface ContextMenuItemSchemaType {
   readonly disabled?: boolean;
   readonly header?: boolean;
   readonly icon?: string;
+  readonly iconImage?: string;
   readonly separatorBefore?: boolean;
   readonly checked?: boolean;
   readonly children?: readonly ContextMenuItemSchemaType[];
@@ -59,6 +63,7 @@ export const ContextMenuItemSchema: Schema.Codec<ContextMenuItemSchemaType> = Sc
   disabled: Schema.optionalKey(Schema.Boolean),
   header: Schema.optionalKey(Schema.Boolean),
   icon: Schema.optionalKey(Schema.String),
+  iconImage: Schema.optionalKey(Schema.String),
   separatorBefore: Schema.optionalKey(Schema.Boolean),
   checked: Schema.optionalKey(Schema.Boolean),
   children: Schema.optionalKey(
@@ -292,6 +297,8 @@ export interface DesktopUpdateState {
   notAppliedVersion?: string;
   /** Off only because a managed policy rules out this channel; switching channels turns it on. */
   channelBlockedByPolicy?: true;
+  /** The check failed only because this build's track differs from the saved `channel`. */
+  trackMismatch?: { readonly buildChannel: DesktopUpdateChannel };
 }
 
 export interface DesktopUpdateReleaseNote {
@@ -336,6 +343,7 @@ export const DesktopUpdateStateSchema = Schema.Struct({
   canRetry: Schema.Boolean,
   notAppliedVersion: Schema.optionalKey(Schema.String),
   channelBlockedByPolicy: Schema.optionalKey(Schema.Literal(true)),
+  trackMismatch: Schema.optionalKey(Schema.Struct({ buildChannel: DesktopUpdateChannelSchema })),
 });
 
 export const DesktopCliCommandStateSchema = Schema.Struct({
@@ -349,6 +357,59 @@ export const DesktopCliCommandStateSchema = Schema.Struct({
   launcherPath: Schema.NullOr(Schema.String),
 });
 export type DesktopCliCommandState = typeof DesktopCliCommandStateSchema.Type;
+
+export const DesktopLiveBuildInfoSchema = Schema.Struct({
+  id: Schema.String,
+  createdAt: Schema.String,
+  /** Short commit of the source checkout the build came from; null when git could not say. */
+  sourceCommit: Schema.NullOr(Schema.String),
+  /** The checkout had uncommitted changes when it was built. */
+  sourceDirty: Schema.Boolean,
+});
+export type DesktopLiveBuildInfo = typeof DesktopLiveBuildInfoSchema.Type;
+
+/** A build made from the source checkout, which the installed app runs in place of its bundled copy. */
+export const DesktopLiveBuildStateSchema = Schema.Struct({
+  /** False unless this is a packaged app that recorded its source checkout. */
+  available: Schema.Boolean,
+  sourceRoot: Schema.NullOr(Schema.String),
+  status: Schema.Literals([
+    "idle",
+    "pulling",
+    "installing",
+    "building",
+    "restart-required",
+    "restarting",
+  ]),
+  /** The build the app runs now; null is the copy bundled in the app. */
+  active: Schema.NullOr(DesktopLiveBuildInfoSchema),
+  /** A finished build whose server code differs; it applies with a backend restart. */
+  pending: Schema.NullOr(DesktopLiveBuildInfoSchema),
+  /** The desktop shell's own sources changed since packaging; those need a reinstall. */
+  shellOutdated: Schema.Boolean,
+  /** Why the last build, restart or start failed. */
+  message: Schema.NullOr(Schema.String),
+  /** The remote branch the checkout follows, as `remote/branch`; null when it follows none. */
+  upstream: Schema.NullOr(Schema.String),
+  /** Commits that branch has and the checkout lacks, as of the last fetch; null when unknown. */
+  behind: Schema.NullOr(Schema.Number),
+  /** Why an upgrade builds the checkout as it is and does not pull those commits first. */
+  pullSkipped: Schema.NullOr(Schema.String),
+});
+export type DesktopLiveBuildState = typeof DesktopLiveBuildStateSchema.Type;
+
+export const DesktopLiveBuildResultSchema = Schema.Struct({
+  outcome: Schema.Literals([
+    "applied",
+    "unchanged",
+    "restart-required",
+    "failed",
+    "busy",
+    "unavailable",
+  ]),
+  state: DesktopLiveBuildStateSchema,
+});
+export type DesktopLiveBuildResult = typeof DesktopLiveBuildResultSchema.Type;
 
 export interface DesktopUpdateActionResult {
   accepted: boolean;
@@ -672,7 +733,7 @@ export interface DesktopPreviewRecordingInputEvent {
 
 export interface DesktopPreviewWebviewConfig {
   partition: string;
-  /** Sandboxed with contextIsolation off so the picker preload can read the React DevTools hook. */
+  /** Sandboxed and context-isolated; the picker preload reaches React through a function it runs in the page. */
   webPreferences: string;
   /** Absolute file:// preload URL; null requires disabling element picking. */
   preloadUrl: string | null;
@@ -1082,11 +1143,28 @@ export const DesktopMediaReadSchema = Schema.Struct({
 });
 export type DesktopMediaRead = typeof DesktopMediaReadSchema.Type;
 
+/** `value` is the resolved locale from `prepare` and the transcript from `transcribe`. */
+export const DesktopAppleSpeechResultSchema = Schema.Union([
+  Schema.Struct({ ok: Schema.Literal(true), value: Schema.String }),
+  Schema.Struct({
+    ok: Schema.Literal(false),
+    code: Schema.Literals(["unavailable", "unsupported-locale", "failed"]),
+  }),
+]);
+export type DesktopAppleSpeechResult = typeof DesktopAppleSpeechResultSchema.Type;
+
+export const DesktopAppleSpeechTranscribeInputSchema = Schema.Struct({
+  locale: Schema.String.check(Schema.isMaxLength(64)),
+  // 16 kHz mono Float32 PCM, at most five minutes.
+  pcm: Schema.Uint8Array,
+});
+
 export const SystemSettingsPaneSchema = Schema.Literals(["full-disk-access"]);
 export type SystemSettingsPane = typeof SystemSettingsPaneSchema.Type;
 
 export interface DesktopBridge {
   getAppBranding: () => DesktopAppBranding | null;
+  getDatabaseMigrationProgress?: () => Promise<DatabaseMigrationProgress | null>;
   /** `null` until the desktop host has read the login shell's environment; ask again later. */
   getRelayTelemetryEnabled: () => boolean | null;
   getPathForFile: (file: File) => string;
@@ -1212,6 +1290,17 @@ export interface DesktopBridge {
     uninstall: () => Promise<DesktopCliCommandState>;
     addToPath: () => Promise<DesktopCliCommandState>;
   };
+  liveBuild: {
+    getState: () => Promise<DesktopLiveBuildState>;
+    /**
+     * Pulls the branch the source checkout follows, installs changed dependencies, builds and
+     * applies the result; a server change waits for `restart`.
+     */
+    upgrade: () => Promise<DesktopLiveBuildResult>;
+    /** Restarts the backend onto the pending build. */
+    restart: () => Promise<DesktopLiveBuildResult>;
+    onState: (listener: (state: DesktopLiveBuildState) => void) => () => void;
+  };
   webLinks: {
     setReady: (ready: boolean) => Promise<void>;
     onOpen: (listener: (url: string) => void) => () => void;
@@ -1222,6 +1311,12 @@ export interface DesktopBridge {
     onRequest: (listener: (request: DesktopAppActivationRequest) => void) => () => void;
   };
   preview: DesktopPreviewBridge;
+  /** On-device dictation through macOS 26 SpeechAnalyzer; absent in older desktop builds. */
+  appleSpeech?: {
+    supportedLocales: () => Promise<readonly string[]>;
+    prepare: (locale: string) => Promise<DesktopAppleSpeechResult>;
+    transcribe: (input: { locale: string; pcm: Uint8Array }) => Promise<DesktopAppleSpeechResult>;
+  };
 }
 
 /** Renderer callback invoked by Electron with a fresh user gesture before display-media capture. */

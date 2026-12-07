@@ -25,6 +25,7 @@ import {
   resolveDefaultFamilyLabel,
   resolveTerminalFontPreference,
   resolveTerminalFontSizePreference,
+  DEFAULT_TYPOGRAPHY_ADVANCED,
   TYPOGRAPHY_ADVANCED_STORAGE_KEY,
 } from "../../appearanceFonts";
 import { AdvancedSettings } from "./AdvancedSettings";
@@ -359,7 +360,7 @@ export function TypographySection() {
   const searchableSetting = useSearchableSetting();
   const [advanced, setAdvanced] = useLocalStorage(
     TYPOGRAPHY_ADVANCED_STORAGE_KEY,
-    false,
+    DEFAULT_TYPOGRAPHY_ADVANCED,
     Schema.Boolean,
   );
   // A deep link or history step must persist the flag too: the terminal reads it, so advanced
@@ -517,8 +518,9 @@ function FontFamilySettingsRow({
           };
         }}
         onKeyDown={(event) => {
+          if (event.nativeEvent.isComposing || event.keyCode === 229) return;
           if (event.key === "Enter") flushDraft();
-          if (event.key === "Escape") {
+          if (event.key === "Escape" && draft !== value) {
             // Discard uncommitted typing without closing the settings page,
             // which is what an unhandled Escape does.
             event.preventDefault();

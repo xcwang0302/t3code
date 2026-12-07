@@ -1,9 +1,24 @@
+import { readThreadFolderMembers } from "@t3tools/client-runtime/state/thread-folders";
+import { presentThreadShell } from "@t3tools/client-runtime/state/models";
+import { executeAtomQuery } from "@t3tools/client-runtime/state/runtime";
+import { orchestrationEnvironment } from "../../state/orchestration";
+import { ThreadFolderId, type ThreadFolderMutation, type ThreadId } from "@t3tools/contracts";
+import {
+  type EnvironmentThreadFolder,
+  resolveFolderReorder,
+  scopedThreadFolderKey,
+  type ThreadFolderCollectChoice,
+  threadFolderCollectUpdate,
+  withSubfolderThreads,
+} from "@t3tools/client-runtime/state/thread-folders";
+import { uuidv4 } from "../../lib/uuid";
+import { serverEnvironment, threadFoldersAtom } from "../../state/server";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import type { ThreadMoveDestination } from "../threads/threadOrder";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import * as ThreadUndo from "@t3tools/client-runtime/state/thread-undo";
 import { showThreadUndoNotice } from "./thread-undo-notice";
-import { canSnooze } from "@t3tools/client-runtime/state/thread-settled";
+import { canSnooze, effectiveSnoozed } from "@t3tools/client-runtime/state/thread-settled";
 import { AuthOrchestrationOperateScope } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Haptics from "expo-haptics";
@@ -19,7 +34,7 @@ import { pinOrderKeyBetween } from "@t3tools/client-runtime/state/thread-sort";
 import { appAtomRegistry } from "../../state/atom-registry";
 import { environmentServerConfigsAtom } from "../../state/server";
 import { connectedEnvironmentIdsAtom } from "../../state/presentation";
-import { readEnvironmentScope } from "../../state/session";
+import { readEnvironmentScope, readEnvironmentScopeDenied } from "../../state/session";
 import { clearComposerDraft } from "../../state/use-composer-drafts";
 import {
   environmentThreadShells,
@@ -32,6 +47,7 @@ import { useAtomCommand } from "../../state/use-atom-command";
 import {
   beginPendingThreadOrder,
   getPendingThreadOrder,
+  addingRelatedThreadsAtom,
   threadDropBusyAtom,
 } from "../../state/thread-order";
 import {
@@ -42,6 +58,7 @@ import {
 import { getThreadListV2OrderedSection } from "../threads/threadListV2";
 import { threadCanArchive } from "./threadArchive";
 import { resolveThreadTitleRename } from "../threads/thread-title-rename";
+import { useStableCallback } from "../../lib/useStableCallback";
 
 function environmentConfigLoaded(environmentId: EnvironmentThreadShell["environmentId"]) {
   return appAtomRegistry.get(environmentServerConfigsAtom).has(environmentId);
@@ -86,8 +103,22 @@ function actionFailureTitle(action: ThreadListAction): string {
   return m(msg("Could not delete thread"));
 }
 
-function checkThreadOperationPermission(thread: EnvironmentThreadShell, title: string): boolean {
-  if (readEnvironmentScope(thread.environmentId, AuthOrchestrationOperateScope)) return true;
+/**
+ * Settle, snooze and their undo queue while the environment is offline, so `triage` allows them
+ * until the host has answered without the scope.
+ */
+function checkThreadOperationPermission(
+  thread: Pick<EnvironmentThreadShell, "environmentId">,
+  title: string,
+  triage = false,
+): boolean {
+  if (
+    triage
+      ? !readEnvironmentScopeDenied(thread.environmentId, AuthOrchestrationOperateScope)
+      : readEnvironmentScope(thread.environmentId, AuthOrchestrationOperateScope)
+  ) {
+    return true;
+  }
   Dialog.alert(title, m(msg("This connection cannot change threads.")));
   return false;
 }
@@ -120,8 +151,10 @@ function useThreadActionExecutor(
     thread: EnvironmentThreadShell,
     onStarted?: () => void,
     restoreUnsettledAt?: string | null,
+    onSucceeded?: (value: unknown) => void,
   ) => {
-    if (!checkThreadOperationPermission(thread, actionFailureTitle(action))) return false;
+    const triage = action === "settle" || action === "unsettle";
+    if (!checkThreadOperationPermission(thread, actionFailureTitle(action), triage)) return false;
     const key = scopedThreadKey(thread.environmentId, thread.id);
     // Drop only a repeat of the latest pending action; Settle → Un-settle → Settle must all send.
     if (latestPendingActions.current.get(key)?.action === action) {
@@ -187,6 +220,7 @@ function useThreadActionExecutor(
         Dialog.alert(actionFailureTitle(action), actionFailureMessage(action, result.cause));
         return false;
       }
+      onSucceeded?.(result.value);
       if (action === "archive" || action === "delete") {
         for (const kind of ["settle", "snooze", "pin"]) ThreadUndo.invalidate(kind, key);
       }
@@ -227,7 +261,41 @@ function confirmThreadDeletion(
   });
 }
 
+export type ThreadFolderParkAction =
+  | "pin"
+  | "unpin"
+  | "settle"
+  | "unsettle"
+  | "wake"
+  | { readonly snoozedUntil: string };
+
 export function useThreadListActions(): {
+  readonly moveThreadToFolder: (
+    thread: EnvironmentThreadShell,
+    folderId: ThreadFolderId | null,
+  ) => Promise<boolean>;
+  readonly createFolder: (thread: EnvironmentThreadShell) => void;
+  readonly createSubfolder: (parent: EnvironmentThreadFolder) => void;
+  readonly nestFolder: (
+    folder: EnvironmentThreadFolder,
+    parentFolderId: ThreadFolderId | null,
+  ) => Promise<boolean>;
+  readonly renameFolder: (folder: EnvironmentThreadFolder) => void;
+  readonly deleteFolder: (folder: EnvironmentThreadFolder, withThreads: boolean) => Promise<void>;
+  readonly moveFolder: (
+    folder: EnvironmentThreadFolder,
+    direction: "up" | "down",
+    shown: ReadonlyArray<EnvironmentThreadFolder>,
+  ) => Promise<boolean>;
+  readonly setFolderCollect: (
+    folder: EnvironmentThreadFolder,
+    choice: ThreadFolderCollectChoice,
+  ) => Promise<boolean>;
+  readonly applyFolderRule: (folder: EnvironmentThreadFolder) => Promise<boolean>;
+  readonly parkFolder: (
+    folder: EnvironmentThreadFolder,
+    action: ThreadFolderParkAction,
+  ) => Promise<boolean>;
   readonly archiveThread: (thread: EnvironmentThreadShell) => Promise<boolean>;
   readonly confirmDeleteThread: (thread: EnvironmentThreadShell) => void;
   readonly settleThread: (thread: EnvironmentThreadShell) => Promise<boolean>;
@@ -247,6 +315,235 @@ export function useThreadListActions(): {
   readonly renameThread: (thread: EnvironmentThreadShell) => void;
   readonly regenerateThreadTitle: (thread: EnvironmentThreadShell) => Promise<boolean>;
 } {
+  const folderMutation = useAtomCommand(serverEnvironment.mutateThreadFolders, {
+    reportFailure: false,
+  });
+  const mutateFolder = async (
+    target: Pick<EnvironmentThreadShell, "environmentId">,
+    mutation: ThreadFolderMutation,
+  ) => {
+    if (!checkThreadOperationPermission(target, m(msg("Could not change folder")))) return false;
+    if (
+      appAtomRegistry.get(environmentServerConfigsAtom).get(target.environmentId)?.environment
+        .capabilities.threadFolders !== true
+    )
+      return false;
+    selectionHaptic();
+    const result = await folderMutation({ environmentId: target.environmentId, input: mutation });
+    if (result._tag === "Success") return true;
+    const error = Cause.squash(result.cause);
+    Dialog.alert(
+      m(msg("Could not change folder")),
+      error instanceof Error ? error.message : m(msg("Try again.")),
+    );
+    return false;
+  };
+  // `shown` is the folder's own section (open or settled), in screen order.
+  const moveFolder = (
+    folder: EnvironmentThreadFolder,
+    direction: "up" | "down",
+    shown: ReadonlyArray<EnvironmentThreadFolder>,
+  ) => {
+    const order = appAtomRegistry
+      .get(threadFoldersAtom)
+      .filter((candidate) => candidate.environmentId === folder.environmentId)
+      .map((candidate) => candidate.id);
+    const ids = shown.map((candidate) => candidate.id);
+    const index = ids.indexOf(folder.id);
+    const move = resolveFolderReorder(
+      order,
+      ids,
+      folder.id,
+      direction === "up" ? index - 1 : index + 2,
+    );
+    if (index < 0 || index === (direction === "up" ? 0 : ids.length - 1) || move === null) {
+      return Promise.resolve(false);
+    }
+    return mutateFolder(folder, { type: "folder.reorder", folderId: folder.id, ...move });
+  };
+  const setFolderCollect = (folder: EnvironmentThreadFolder, choice: ThreadFolderCollectChoice) => {
+    const update = threadFolderCollectUpdate(folder, choice);
+    return update ? mutateFolder(folder, update) : Promise.resolve(false);
+  };
+  const applyFolderRule = (folder: EnvironmentThreadFolder) => {
+    const key = scopedThreadFolderKey(folder);
+    const adding = appAtomRegistry.get(addingRelatedThreadsAtom);
+    if (adding.includes(key)) return Promise.resolve(false);
+    appAtomRegistry.set(addingRelatedThreadsAtom, [...adding, key]);
+    return mutateFolder(folder, { type: "folder.applyRule", folderId: folder.id }).finally(() =>
+      appAtomRegistry.set(
+        addingRelatedThreadsAtom,
+        appAtomRegistry.get(addingRelatedThreadsAtom).filter((entry) => entry !== key),
+      ),
+    );
+  };
+  const loadFolderMembers = async (folder: EnvironmentThreadFolder) => {
+    try {
+      const members = await readThreadFolderMembers(
+        folder,
+        appAtomRegistry.get(environmentThreadShells.threadShellsAtom),
+        async (threadId) => {
+          const result = await executeAtomQuery(
+            appAtomRegistry,
+            orchestrationEnvironment.threadFamily({
+              environmentId: folder.environmentId,
+              input: { threadId },
+            }),
+            { refresh: true, reportFailure: false },
+          );
+          if (result._tag !== "Success") throw new Error("Could not load folder threads.");
+          return result.value.threads.map((thread) =>
+            presentThreadShell(folder.environmentId, thread),
+          );
+        },
+      );
+      return members.filter((thread) => thread.archivedAt === null && thread.deletedAt === null);
+    } catch {
+      Dialog.alert(
+        m(msg("Could not change folder")),
+        m(msg("Could not load every thread. Try again.")),
+      );
+      return null;
+    }
+  };
+  // Members that need the user cannot snooze, so a snoozed folder skips them. A parent's
+  // actions cover its subfolders too.
+  const parkFolder = async (folder: EnvironmentThreadFolder, action: ThreadFolderParkAction) => {
+    if (action === "pin" || action === "unpin") {
+      return mutateFolder(folder, {
+        type: "folder.update",
+        folderId: folder.id,
+        pinned: action === "pin",
+      });
+    }
+    const allMembers = await loadFolderMembers(
+      withSubfolderThreads(appAtomRegistry.get(threadFoldersAtom), folder),
+    );
+    if (allMembers === null) return false;
+    const now = new Date().toISOString();
+    const results = await Promise.all(
+      allMembers.flatMap((thread) => {
+        const settled = thread.settledOverride === "settled";
+        if (action === "settle") return settled ? [] : [settleThread(thread)];
+        if (action === "unsettle") return settled ? [unsettleThread(thread)] : [];
+        if (action === "wake") return thread.snoozedUntil != null ? [unsnoozeThread(thread)] : [];
+        return settled || effectiveSnoozed(thread, { now }) || !canSnooze(thread, { now })
+          ? []
+          : [snoozeThread(thread, action.snoozedUntil)];
+      }),
+    );
+    return results.every(Boolean);
+  };
+  const moveThreadToFolder = (thread: EnvironmentThreadShell, folderId: ThreadFolderId | null) =>
+    mutateFolder(thread, { type: "folder.move", threadIds: [thread.id], folderId });
+  const nestFolder = (folder: EnvironmentThreadFolder, parentFolderId: ThreadFolderId | null) =>
+    mutateFolder(folder, { type: "folder.nest", folderId: folder.id, parentFolderId });
+  // A folder for a thread, or an empty subfolder inside a top-level folder.
+  const promptNewFolder = (
+    target: Pick<EnvironmentThreadShell, "environmentId">,
+    title: string,
+    contents: { readonly threadIds: [ThreadId] } | { readonly parentFolderId: ThreadFolderId },
+  ) => {
+    if (!checkThreadOperationPermission(target, m(msg("Could not create folder")))) return;
+    Dialog.prompt({
+      title,
+      initialValue: "",
+      confirmText: m(msg("Create", { $context: "verb, confirms creating a folder" })),
+      onConfirm: (value) => {
+        const name = value.trim();
+        if (!name || name.length > 80) {
+          Dialog.alert(
+            m(msg("Could not create folder")),
+            m(msg("Use a name with 1 to 80 characters.")),
+          );
+          return;
+        }
+        void mutateFolder(target, {
+          type: "folder.create",
+          folderId: ThreadFolderId.make(`folder:${uuidv4()}`),
+          name,
+          ...contents,
+        });
+      },
+    });
+  };
+  const createFolder = (thread: EnvironmentThreadShell) =>
+    promptNewFolder(thread, m(msg("New folder")), { threadIds: [thread.id] });
+  const createSubfolder = (parent: EnvironmentThreadFolder) =>
+    promptNewFolder(parent, m(msg("New subfolder")), { parentFolderId: parent.id });
+  const renameFolder = (folder: EnvironmentThreadFolder) => {
+    if (!checkThreadOperationPermission(folder, m(msg("Could not rename folder")))) return;
+    Dialog.prompt({
+      title: m(msg("Rename folder")),
+      initialValue: folder.name,
+      confirmText: m(msg("Rename", { $context: "verb, confirms renaming a folder" })),
+      onConfirm: (value) => {
+        const name = value.trim();
+        if (!name || name.length > 80) {
+          Dialog.alert(
+            m(msg("Could not rename folder")),
+            m(msg("Use a name with 1 to 80 characters.")),
+          );
+          return;
+        }
+        if (name === folder.name) return;
+        void mutateFolder(folder, { type: "folder.update", folderId: folder.id, name });
+      },
+    });
+  };
+  const deleteFolder = async (folder: EnvironmentThreadFolder, withThreads: boolean) => {
+    if (!checkThreadOperationPermission(folder, m(msg("Could not delete folder")))) return;
+    const threads = withThreads ? await loadFolderMembers(folder) : [];
+    if (threads === null) return;
+    const subfolders = appAtomRegistry
+      .get(threadFoldersAtom)
+      .filter(
+        (candidate) =>
+          candidate.environmentId === folder.environmentId &&
+          candidate.parentFolderId === folder.id,
+      );
+    // Its subfolders move to the top level and keep their threads.
+    const subfoldersMoveUp =
+      subfolders.length === 0
+        ? []
+        : [
+            m(
+              msg(
+                "{count, plural, one {{count} subfolder ({names}) moves to the top level; its threads stay in it.} other {{count} subfolders ({names}) move to the top level; their threads stay in them.}}",
+                {
+                  count: subfolders.length,
+                  names: subfolders.map((child) => child.name).join(", "),
+                },
+              ),
+            ),
+          ];
+    Dialog.confirm({
+      title: withThreads
+        ? m(
+            msg(
+              "{count, plural, one {Delete folder and {count} thread?} other {Delete folder and {count} threads?}}",
+              { count: threads.length },
+            ),
+          )
+        : m(msg("Delete folder?")),
+      message: [
+        withThreads
+          ? m(msg("The threads will be permanently deleted, including their terminal history."))
+          : m(msg("Threads will stay in your thread list.")),
+        ...subfoldersMoveUp,
+      ].join("\n"),
+      confirmText: m(msg("Delete", { $context: "verb, confirms deleting a folder" })),
+      destructive: true,
+      onConfirm: () => {
+        void (async () => {
+          for (const thread of threads) {
+            if (!(await executeAction("delete", thread))) return;
+          }
+          await mutateFolder(folder, { type: "folder.delete", folderId: folder.id });
+        })();
+      },
+    });
+  };
   const executeAction = useThreadActionExecutor();
   const snoozeMutation = useAtomCommand(threadEnvironment.snooze, { reportFailure: false });
   const unsnoozeMutation = useAtomCommand(threadEnvironment.unsnooze, { reportFailure: false });
@@ -276,12 +573,16 @@ export function useThreadListActions(): {
       claim,
       undo: async () => {
         try {
+          let cancelledOnDevice = false;
           await ThreadUndo.executeThreadUndo(
             plan,
             async (step) => {
+              if (cancelledOnDevice) return true;
               switch (step.action) {
                 case "unsettle":
-                  return unsettleThread(thread, step.restoreUnsettledAt);
+                  return unsettleThread(thread, step.restoreUnsettledAt, (value) => {
+                    cancelledOnDevice = ThreadUndo.cancelledOnDevice(value);
+                  });
                 case "unsnooze":
                   return unsnoozeThread(thread);
                 case "pin":
@@ -299,7 +600,7 @@ export function useThreadListActions(): {
                     action === "Unpinned"
                       ? m(msg("Could not undo unpin"))
                       : m(msg("Could not undo settle"));
-                  if (!checkThreadOperationPermission(thread, failureTitle)) return false;
+                  if (!checkThreadOperationPermission(thread, failureTitle, true)) return false;
                   const result = await snoozeMutation({
                     environmentId: thread.environmentId,
                     input: { threadId: thread.id, snoozedUntil: step.snoozedUntil },
@@ -346,7 +647,9 @@ export function useThreadListActions(): {
     return succeeded;
   };
   const snoozeThread = async (thread: EnvironmentThreadShell, snoozedUntil: string) => {
-    if (!checkThreadOperationPermission(thread, m(msg("Could not snooze thread")))) return false;
+    if (!checkThreadOperationPermission(thread, m(msg("Could not snooze thread")), true)) {
+      return false;
+    }
     const key = scopedThreadKey(thread.environmentId, thread.id);
     if (snoozeInFlightThreadKeys.current.has(key)) {
       return false;
@@ -410,7 +713,9 @@ export function useThreadListActions(): {
     return succeeded;
   };
   const unsnoozeThread = async (thread: EnvironmentThreadShell) => {
-    if (!checkThreadOperationPermission(thread, m(msg("Could not wake thread")))) return false;
+    if (!checkThreadOperationPermission(thread, m(msg("Could not wake thread")), true)) {
+      return false;
+    }
     const key = scopedThreadKey(thread.environmentId, thread.id);
     if (snoozeInFlightThreadKeys.current.has(key)) {
       return false;
@@ -458,7 +763,9 @@ export function useThreadListActions(): {
   const unsettleThread = async (
     thread: EnvironmentThreadShell,
     restoreUnsettledAt?: string | null,
-  ) => (await executeAction("unsettle", thread, undefined, restoreUnsettledAt)) === true;
+    onSucceeded?: (value: unknown) => void,
+  ) =>
+    (await executeAction("unsettle", thread, undefined, restoreUnsettledAt, onSucceeded)) === true;
   const pinThread = async (thread: EnvironmentThreadShell, restoreOrderKey?: string) => {
     if (!checkThreadOperationPermission(thread, m(msg("Could not pin thread")))) return false;
     if (!environmentConfigLoaded(thread.environmentId)) {
@@ -702,6 +1009,7 @@ export function useThreadListActions(): {
     }
     const ordered = getThreadListV2OrderedSection({
       threads: shells,
+      folders: appAtomRegistry.get(threadFoldersAtom),
       section,
       now: new Date().toISOString(),
       queuedThreadKeys: appAtomRegistry.get(queuedThreadKeysAtom),
@@ -806,20 +1114,51 @@ export function useThreadListActions(): {
   const confirmDeleteThread = (thread: EnvironmentThreadShell) =>
     confirmThreadDeletion(executeAction, thread);
 
+  // Stable, so a list that re-renders does not re-render every row these reach.
   // `moveThread` looks up its own row, and refuses while a list holds older rows.
   return {
-    archiveThread: (thread) => archiveThread(liveThread(thread)),
-    confirmDeleteThread: (thread) => confirmDeleteThread(liveThread(thread)),
-    settleThread: (thread) => settleThread(liveThread(thread)),
-    snoozeThread: (thread, snoozedUntil) => snoozeThread(liveThread(thread), snoozedUntil),
-    unsnoozeThread: (thread) => unsnoozeThread(liveThread(thread)),
-    unsettleThread: (thread) => unsettleThread(liveThread(thread)),
-    pinThread: (thread) => pinThread(liveThread(thread)),
-    unpinThread: (thread) => unpinThread(liveThread(thread)),
-    setThreadAutoSettle: (thread, enabled) => setThreadAutoSettle(liveThread(thread), enabled),
-    moveThread,
-    renameThread: (thread) => renameThread(liveThread(thread)),
-    regenerateThreadTitle: (thread) => regenerateThreadTitle(liveThread(thread)),
+    moveThreadToFolder,
+    createFolder,
+    createSubfolder,
+    nestFolder,
+    renameFolder,
+    deleteFolder,
+    moveFolder,
+    setFolderCollect,
+    applyFolderRule,
+    parkFolder,
+    archiveThread: useStableCallback((thread: EnvironmentThreadShell) =>
+      archiveThread(liveThread(thread)),
+    ),
+    confirmDeleteThread: useStableCallback((thread: EnvironmentThreadShell) =>
+      confirmDeleteThread(liveThread(thread)),
+    ),
+    settleThread: useStableCallback((thread: EnvironmentThreadShell) =>
+      settleThread(liveThread(thread)),
+    ),
+    snoozeThread: useStableCallback((thread: EnvironmentThreadShell, snoozedUntil: string) =>
+      snoozeThread(liveThread(thread), snoozedUntil),
+    ),
+    unsnoozeThread: useStableCallback((thread: EnvironmentThreadShell) =>
+      unsnoozeThread(liveThread(thread)),
+    ),
+    unsettleThread: useStableCallback((thread: EnvironmentThreadShell) =>
+      unsettleThread(liveThread(thread)),
+    ),
+    pinThread: useStableCallback((thread: EnvironmentThreadShell) => pinThread(liveThread(thread))),
+    unpinThread: useStableCallback((thread: EnvironmentThreadShell) =>
+      unpinThread(liveThread(thread)),
+    ),
+    setThreadAutoSettle: useStableCallback((thread: EnvironmentThreadShell, enabled: boolean) =>
+      setThreadAutoSettle(liveThread(thread), enabled),
+    ),
+    moveThread: useStableCallback(moveThread),
+    renameThread: useStableCallback((thread: EnvironmentThreadShell) =>
+      renameThread(liveThread(thread)),
+    ),
+    regenerateThreadTitle: useStableCallback((thread: EnvironmentThreadShell) =>
+      regenerateThreadTitle(liveThread(thread)),
+    ),
   };
 }
 
