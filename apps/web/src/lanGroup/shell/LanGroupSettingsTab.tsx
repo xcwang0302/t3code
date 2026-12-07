@@ -6,7 +6,15 @@ import type {
   LanGroupSnapshot,
   ProjectId,
 } from "@t3tools/contracts";
-import { BotIcon, CheckIcon, CopyIcon, LinkIcon, LogOutIcon, UsersIcon } from "lucide-react";
+import {
+  BotIcon,
+  CheckIcon,
+  CopyIcon,
+  ImageIcon,
+  LinkIcon,
+  LogOutIcon,
+  UsersIcon,
+} from "lucide-react";
 import { T, useGT } from "gt-react";
 import { useRef, useState, type ReactNode } from "react";
 
@@ -27,6 +35,7 @@ import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
 import { useProjects } from "../../state/entities";
 import { usePrimaryEnvironmentId } from "../../state/environments";
 import { sendLanGroupCommand } from "../client/hooks";
+import { shrinkAvatar } from "./avatarImage";
 import { toastLanGroupFailure } from "./feedback";
 import { useGroupAis } from "./LanGroupMembersPanel";
 import type { LanGroupSurface } from "./LanGroupView";
@@ -157,6 +166,56 @@ function InviteRows({ groupId, snapshot }: { groupId: LanGroupId; snapshot: LanG
   );
 }
 
+/** Picks, shrinks and sends my picture for this group, or clears it back to my initial. */
+function MyAvatarControls({ groupId, hasAvatar }: { groupId: LanGroupId; hasAvatar: boolean }) {
+  const gt = useGT();
+  const input = useRef<HTMLInputElement>(null);
+  const setAvatar = (avatar: string | null) =>
+    sendLanGroupCommand(groupId, { type: "avatar.set", avatar });
+  const pick = async (file: File) => {
+    try {
+      await setAvatar(await shrinkAvatar(file));
+    } catch (error) {
+      toastLanGroupFailure(gt("Could not change your picture"), error);
+    }
+  };
+  return (
+    <>
+      <input
+        ref={input}
+        type="file"
+        aria-label={gt("Picture file", { $context: "file picker for the member's own avatar" })}
+        accept="image/png,image/jpeg,image/webp,image/gif"
+        className="hidden"
+        onChange={(event) => {
+          const file = event.currentTarget.files?.[0];
+          event.currentTarget.value = "";
+          if (file !== undefined) void pick(file);
+        }}
+      />
+      <Button size="xs" variant="outline" onClick={() => input.current?.click()}>
+        <ImageIcon />
+        {hasAvatar
+          ? gt("Change picture", { $context: "button, the member's own avatar" })
+          : gt("Set picture", { $context: "button, the member's own avatar" })}
+      </Button>
+      {hasAvatar ? (
+        <Button
+          size="xs"
+          variant="ghost-muted"
+          onClick={() =>
+            void setAvatar(null).catch((error: unknown) =>
+              toastLanGroupFailure(gt("Could not remove your picture"), error),
+            )
+          }
+        >
+          <T context="button, removes the member's own avatar">Remove picture</T>
+        </Button>
+      ) : null}
+    </>
+  );
+}
+
 function MemberRows({ groupId, snapshot }: { groupId: LanGroupId; snapshot: LanGroupSnapshot }) {
   const gt = useGT();
   const isOwner = snapshot.me === snapshot.group.ownerMemberId;
@@ -176,7 +235,7 @@ function MemberRows({ groupId, snapshot }: { groupId: LanGroupId; snapshot: LanG
     <>
       {snapshot.members.map((member) => (
         <div key={member.id} className="flex min-h-12 items-center gap-2.5 px-4 py-2 text-sm">
-          <MemberMark name={member.name} />
+          <MemberMark name={member.name} avatar={member.avatar} />
           <span className="min-w-0 truncate font-medium">{member.name}</span>
           <span className="shrink-0 text-xs text-muted-foreground">
             {member.id === snapshot.group.ownerMemberId
@@ -189,6 +248,9 @@ function MemberRows({ groupId, snapshot }: { groupId: LanGroupId; snapshot: LanG
           <span className="ms-auto">
             <PresenceLabel presence={member.online ? "online" : "offline"} />
           </span>
+          {member.id === snapshot.me ? (
+            <MyAvatarControls groupId={groupId} hasAvatar={member.avatar !== undefined} />
+          ) : null}
           {isOwner && member.id !== snapshot.group.ownerMemberId ? (
             <Button
               size="xs"

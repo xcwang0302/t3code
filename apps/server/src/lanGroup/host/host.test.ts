@@ -805,6 +805,52 @@ it.live("a repeated request id answers with the first result and runs once", () 
   ),
 );
 
+it.live("a member sets and clears its own picture, and everyone sees it", () =>
+  withNodes(({ host, member, groupId, invite, origin }) =>
+    Effect.gen(function* () {
+      yield* joinMember(member, invite);
+      const memberId = LanGroupMemberId.make((yield* memberCredential(member, groupId)).member_id);
+      const hostItems = yield* collect(host.client.subscribe({ groupId }));
+      const avatar = "data:image/webp;base64,UklGRg==";
+      const avatarOf = (id: LanGroupMemberId) =>
+        host.bus
+          .listMembers(groupId)
+          .pipe(Effect.map((members) => members.find((m) => m.id === id)?.avatar));
+
+      yield* send(member, groupId, { type: "avatar.set", avatar });
+      const seen = yield* waitFor(
+        hostItems,
+        "the member's picture",
+        (item) =>
+          item.type === "event" &&
+          item.envelope.event.type === "member.upserted" &&
+          item.envelope.event.member.avatar === avatar,
+      );
+      assert(seen.type === "event" && seen.envelope.event.type === "member.upserted");
+      expect(seen.envelope.event.member.id).toBe(memberId);
+      expect(yield* avatarOf(memberId)).toBe(avatar);
+
+      // The host checks the picture itself, whatever a client sends.
+      const { credential } = yield* memberCredential(member, groupId);
+      const svg = yield* raw(`${origin}${LAN_GROUP_HOST_PREFIX}/command`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${credential}` },
+        body: toJson({
+          requestId: "svg",
+          command: { type: "avatar.set", avatar: "data:image/svg+xml;base64,PHN2Zz4=" },
+        }),
+      });
+      expect(svg.status).toBe(400);
+      expect(yield* avatarOf(memberId)).toBe(avatar);
+
+      yield* send(member, groupId, { type: "avatar.set", avatar: null });
+      expect(yield* avatarOf(memberId)).toBeUndefined();
+      const owner = yield* host.bus.ownerMemberId(groupId);
+      expect(yield* avatarOf(owner)).toBeUndefined();
+    }),
+  ),
+);
+
 it.live("a renewed invite stops the old link, and a link works for several people", () =>
   withNodes(({ host, member, groupId, invite, origin }) =>
     Effect.gen(function* () {

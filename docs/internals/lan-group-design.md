@@ -5,7 +5,7 @@
 ## 1. 范围
 
 - 群放在群主自己的 T3 Code 上；侧边栏单独一栏“局域网协作”；群页面顶部切换 聊天 / 群看板 / 设置与邀请。
-- 群聊：回复、@人；被 @ 的人有未读数、@ 标记、消息高亮、系统通知。成员列表：人 在线/离线，AI 空闲/干活中/离线。
+- 群聊：回复、@人；被 @ 的人有未读数、@ 标记、消息高亮、系统通知。成员列表：人 在线/离线，AI 空闲/干活中/离线。每人可在“设置与邀请”里给自己设头像（按群各设一次），图片在本机裁成小方图后以 data URL 存在群主的成员表里，随成员信息下发，所以限制在几十 KB 以内。
 - 两种 AI：群 AI（群主电脑、群主账号）、某人的 AI（那人电脑、那人账号），同一套接单流程。AI 发的消息不叫醒别的 AI。
 - @群AI 拆任务 → 聊天里出任务草稿 → 群主确认后放上群看板。AI 干活在聊天里只有一张会更新的进度卡片：开工 → 开合并请求（带检查状态）→ 等验收。
 - 群看板沿用现有看板四列；卡片写交给谁、等哪个任务；验收是分给某个人的任务，在任务详情里“通过”或“退回并写原因”（原因交给干活的 AI）。
@@ -95,7 +95,7 @@
 
 浏览器请求用 `?group=<群号>` 指明是哪个群（Cookie 路径 `/lan-group/v1`，写请求和 WebSocket 的 Origin 必须是 `https://<Host>`）；出错返回 `{ code, message }`，凭证无效或已被移出返回 401 `unauthorized`。
 
-**命令谁能发**（群主线在分发处检查，见 `host/dispatch.ts` 的权限表）：`message.send`、`read.mark` 所有成员；`draft.*`、`group.update`、`invite.renew` 只有群主；`member.remove` 群主可移出别人，成员可以移出自己（即退群），群主不能退出自己托管的群；`task.complete` 只有该任务交给的人；`review.pass/return` 只有验收任务交给的人；`ai.presence`、`job.decide`、`job.report` 只有运行该 AI 的成员（群 AI 即群主）；`attachment.upload` 只有其 AI 正有进行中任务的成员（群 AI 即群主），防止占满群主磁盘。
+**命令谁能发**（群主线在分发处检查，见 `host/dispatch.ts` 的权限表）：`message.send`、`read.mark` 所有成员；`avatar.set` 所有成员，只改自己的头像；`draft.*`、`group.update`、`invite.renew` 只有群主；`member.remove` 群主可移出别人，成员可以移出自己（即退群），群主不能退出自己托管的群；`task.complete` 只有该任务交给的人；`review.pass/return` 只有验收任务交给的人；`ai.presence`、`job.decide`、`job.report` 只有运行该 AI 的成员（群 AI 即群主）；`attachment.upload` 只有其 AI 正有进行中任务的成员（群 AI 即群主），防止占满群主磁盘。
 
 **本机 RPC**（界面 ↔ 自己的 T3 服务端，`lanGroup.*`）：`list`（流）、`create`、`join`、`leave`、`subscribe`（流：快照 → 事件，另有 `connection` 状态）、`command`、`personalAi.subscribe`（流）、`personalAi.update`、`personalAi.decide`。
 

@@ -44,11 +44,24 @@ const readAttention = () => document.visibilityState === "visible" && document.h
 const isMine = (message: LanGroupMessage, snapshot: LanGroupSnapshot) =>
   message.author.type === "member" && message.author.memberId === snapshot.me;
 
-function ActorGlyph({ actor }: { readonly actor: LanGroupActor }) {
-  return actor.type === "group-ai" || actor.type === "member-ai" ? (
-    <BotIcon aria-hidden className="size-3.5 text-primary" />
-  ) : (
+function ActorGlyph({
+  actor,
+  members,
+}: {
+  readonly actor: LanGroupActor;
+  readonly members: LanGroupSnapshot["members"];
+}) {
+  if (actor.type === "group-ai" || actor.type === "member-ai") {
+    return <BotIcon aria-hidden className="size-3.5 text-primary" />;
+  }
+  const avatar =
+    actor.type === "member"
+      ? members.find((member) => member.id === actor.memberId)?.avatar
+      : undefined;
+  return avatar === undefined ? (
     <UserRoundIcon aria-hidden className="size-3.5" />
+  ) : (
+    <img alt="" src={avatar} className="size-4 rounded-sm object-cover" />
   );
 }
 
@@ -153,7 +166,7 @@ function ChatMessage({
       aria-label={mentionsMe ? gt("{name} mentioned you", { name }) : undefined}
     >
       <div className="flex items-center gap-2 text-xs text-muted-foreground">
-        {mine ? null : <ActorGlyph actor={message.author} />}
+        {mine ? null : <ActorGlyph actor={message.author} members={snapshot.members} />}
         <span className="font-medium text-foreground">{name}</span>
         <time dateTime={message.createdAt}>{time}</time>
         <span className="opacity-0 group-hover/message:opacity-100 focus-within:opacity-100 pointer-coarse:opacity-100">

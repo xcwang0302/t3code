@@ -61,7 +61,7 @@ export function LanGroupMembersPanel({ snapshot }: { readonly snapshot: LanGroup
       <ul className="flex flex-col">
         {snapshot.members.map((member) => (
           <li key={member.id} className="flex min-h-10 items-center gap-2.5 text-sm">
-            <MemberMark name={member.name} />
+            <MemberMark name={member.name} avatar={member.avatar} />
             <span className="min-w-0 truncate">{member.name}</span>
             {member.id === snapshot.group.ownerMemberId ? (
               <Badge size="sm" variant="secondary">

@@ -392,6 +392,12 @@ export function createFakeLanGroupClient(): LanGroupClient {
       case "member.removed":
         state = { ...state, members: state.members.filter((m) => m.id !== event.memberId) };
         break;
+      case "member.upserted":
+        state = {
+          ...state,
+          members: state.members.map((m) => (m.id === event.member.id ? event.member : m)),
+        };
+        break;
       default:
         break;
     }
@@ -526,6 +532,16 @@ export function createFakeLanGroupClient(): LanGroupClient {
       case "member.remove":
         emit({ type: "member.removed", memberId: command.memberId });
         return {};
+      case "avatar.set": {
+        const mine = state.members.find((member) => member.id === me);
+        if (mine === undefined) return {};
+        const { avatar: _previous, ...rest } = mine;
+        emit({
+          type: "member.upserted",
+          member: command.avatar === null ? rest : { ...rest, avatar: command.avatar },
+        });
+        return {};
+      }
       default:
         return {};
     }

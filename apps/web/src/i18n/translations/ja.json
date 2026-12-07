@@ -13838,5 +13838,11 @@
   "f3349922f8c65fa1": "AI working",
   "b9ee906d9d85fce1": "Running for {time}",
   "fcb97fd544370f8f": "part of {title}",
-  "d753ddc64e714a85": "Could not send the task to the requirement thread"
+  "d753ddc64e714a85": "Could not send the task to the requirement thread",
+  "1691b7f39aef0513": "アイコン画像を変更できませんでした",
+  "8725757e86018565": "アイコン画像ファイル",
+  "d204b77b6b040ee5": "アイコンを変更",
+  "4ee1d18cf6bad37d": "アイコンを設定",
+  "0b56c81e9e5d5699": "アイコン画像を削除できませんでした",
+  "4fa07ceadd0b151e": "アイコンを削除"
 }

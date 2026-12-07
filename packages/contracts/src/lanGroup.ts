@@ -63,6 +63,16 @@ export const LanGroupMemberName = TrimmedNonEmptyString.check(
   Schema.isMaxLength(LAN_GROUP_MEMBER_NAME_MAX_LENGTH),
 );
 
+/**
+ * A member's picture as a small base64 data URL, shrunk on the member's own device. Members and
+ * events carry it inline, so it stays a few kilobytes.
+ */
+export const LAN_GROUP_AVATAR_MAX_LENGTH = 48_000;
+export const LanGroupAvatar = Schema.String.check(
+  Schema.isMaxLength(LAN_GROUP_AVATAR_MAX_LENGTH),
+  Schema.isPattern(/^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}$/),
+);
+
 export const LanGroupMemberRole = Schema.Literals(["owner", "member"]);
 export type LanGroupMemberRole = typeof LanGroupMemberRole.Type;
 /** desktop: a member's T3 server joined. browser: a person joined from a browser page. */
@@ -78,6 +88,8 @@ export const LanGroupMember = Schema.Struct({
   client: LanGroupMemberClient,
   online: Schema.Boolean,
   joinedAt: IsoDateTime,
+  /** Absent until the member picks a picture. */
+  avatar: Schema.optional(LanGroupAvatar),
   /** The member's own AI, when their T3 Code offers it to groups. Never for browser members. */
   ai: Schema.NullOr(Schema.Struct({ status: LanGroupAiStatus })),
 });
@@ -350,6 +362,8 @@ export const LanGroupCommand = Schema.Union([
   }),
   Schema.Struct({ type: Schema.Literal("invite.renew") }),
   Schema.Struct({ type: Schema.Literal("member.remove"), memberId: LanGroupMemberId }),
+  // Any member, about itself; null goes back to the initial
+  Schema.Struct({ type: Schema.Literal("avatar.set"), avatar: Schema.NullOr(LanGroupAvatar) }),
   // The assignee of a person's work task, or the reviewer of a review task
   Schema.Struct({ type: Schema.Literal("task.complete"), taskId: LanGroupTaskId }),
   Schema.Struct({ type: Schema.Literal("review.pass"), taskId: LanGroupTaskId }),

@@ -13903,5 +13903,11 @@
   "f3349922f8c65fa1": "AI working",
   "b9ee906d9d85fce1": "Running for {time}",
   "fcb97fd544370f8f": "part of {title}",
-  "d753ddc64e714a85": "Could not send the task to the requirement thread"
+  "d753ddc64e714a85": "Could not send the task to the requirement thread",
+  "1691b7f39aef0513": "Não foi possível alterar sua foto",
+  "8725757e86018565": "Arquivo de imagem",
+  "d204b77b6b040ee5": "Alterar foto",
+  "4ee1d18cf6bad37d": "Definir foto",
+  "0b56c81e9e5d5699": "Não foi possível remover sua foto",
+  "4fa07ceadd0b151e": "Remover foto"
 }

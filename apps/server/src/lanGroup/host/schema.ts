@@ -35,6 +35,14 @@ export const ensureLanGroupHostSchema = Effect.gen(function* () {
       PRIMARY KEY (group_id, member_id)
     )
   `;
+  const memberColumns = new Set(
+    (yield* sql<{ name: string }>`PRAGMA table_info(lan_group_members)`).map(
+      (column) => column.name,
+    ),
+  );
+  if (!memberColumns.has("avatar")) {
+    yield* sql`ALTER TABLE lan_group_members ADD COLUMN avatar TEXT`;
+  }
   yield* sql`
     CREATE TABLE IF NOT EXISTS lan_group_messages (
       group_id TEXT NOT NULL,

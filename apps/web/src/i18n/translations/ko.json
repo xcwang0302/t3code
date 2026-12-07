@@ -13834,5 +13834,11 @@
   "f3349922f8c65fa1": "AI working",
   "b9ee906d9d85fce1": "Running for {time}",
   "fcb97fd544370f8f": "part of {title}",
-  "d753ddc64e714a85": "Could not send the task to the requirement thread"
+  "d753ddc64e714a85": "Could not send the task to the requirement thread",
+  "1691b7f39aef0513": "프로필 사진을 변경할 수 없습니다",
+  "8725757e86018565": "사진 파일",
+  "d204b77b6b040ee5": "사진 변경",
+  "4ee1d18cf6bad37d": "사진 설정",
+  "0b56c81e9e5d5699": "프로필 사진을 삭제할 수 없습니다",
+  "4fa07ceadd0b151e": "사진 삭제"
 }

@@ -97,6 +97,7 @@ interface MemberRow {
   readonly read_seq: number;
   readonly joined_at: string;
   readonly removed_at: string | null;
+  readonly avatar: string | null;
 }
 
 interface MessageRow {
@@ -218,6 +219,11 @@ export class LanGroupHostStore extends Context.Service<
       offered: boolean,
       status: LanGroupAiStatus,
     ) => Effect.Effect<void, LanGroupError>;
+    readonly setAvatar: (
+      groupId: LanGroupId,
+      memberId: LanGroupMemberId,
+      avatar: string | null,
+    ) => Effect.Effect<void, LanGroupError>;
     readonly markRead: (
       groupId: LanGroupId,
       memberId: LanGroupMemberId,
@@ -306,6 +312,7 @@ const make = Effect.gen(function* () {
       client: row.client === "browser" ? "browser" : "desktop",
       online,
       joinedAt: row.joined_at,
+      ...(row.avatar === null ? {} : { avatar: row.avatar }),
       ai:
         row.client === "desktop" && row.ai_offered === 1
           ? { status: online ? aiStatus(row.ai_status) : "offline" }
@@ -815,6 +822,13 @@ const make = Effect.gen(function* () {
         yield* publishMember(groupId, memberId);
       },
     ),
+    setAvatar: Effect.fn("LanGroupHostStore.setAvatar")(function* (groupId, memberId, avatar) {
+      yield* sql`
+        UPDATE lan_group_members SET avatar = ${avatar}
+        WHERE group_id = ${groupId} AND member_id = ${memberId}
+      `.pipe(storeFailure("save the picture"));
+      yield* publishMember(groupId, memberId);
+    }),
     markRead: Effect.fn("LanGroupHostStore.markRead")(function* (groupId, memberId, seq) {
       const group = yield* requireGroup(groupId);
       const rows = yield* sql<{ read_seq: number }>`

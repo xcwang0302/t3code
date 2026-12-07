@@ -13910,5 +13910,11 @@
   "f3349922f8c65fa1": "AI working",
   "b9ee906d9d85fce1": "Running for {time}",
   "fcb97fd544370f8f": "part of {title}",
-  "d753ddc64e714a85": "Could not send the task to the requirement thread"
+  "d753ddc64e714a85": "Could not send the task to the requirement thread",
+  "1691b7f39aef0513": "Det gick inte att byta din bild",
+  "8725757e86018565": "Bildfil",
+  "d204b77b6b040ee5": "Byt bild",
+  "4ee1d18cf6bad37d": "Välj bild",
+  "0b56c81e9e5d5699": "Det gick inte att ta bort din bild",
+  "4fa07ceadd0b151e": "Ta bort bild"
 }

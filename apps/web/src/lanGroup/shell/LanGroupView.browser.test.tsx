@@ -216,6 +216,44 @@ describe("LanGroupView", () => {
     await expect.element(memberScreen.getByText("张三, 李四")).toBeVisible();
     expect(memberScreen.getByRole("button", { name: /^Remove / }).elements()).toHaveLength(0);
   });
+
+  it("lets each member set and remove their own picture, which everyone then sees", async () => {
+    using member = fakeGroup("lisi");
+    await using screen = await render(<Group />);
+    await screen.getByRole("tab", { name: "Settings & invite" }).click();
+    // Only my own row offers a picture.
+    expect(screen.getByRole("button", { name: "Set picture" }).elements()).toHaveLength(1);
+
+    const canvas = document.createElement("canvas");
+    canvas.width = 300;
+    canvas.height = 200;
+    const context = canvas.getContext("2d")!;
+    context.fillStyle = "#3a7";
+    context.fillRect(0, 0, 300, 200);
+    const png = await new Promise<Blob>((resolve) => canvas.toBlob((blob) => resolve(blob!)));
+    await userEvent.upload(
+      screen.getByLabelText("Picture file"),
+      new File([png], "me.png", { type: "image/png" }),
+    );
+    await vi.waitFor(() => expect(member.calls("avatar.set")).toHaveLength(1));
+    const [sent] = member.calls("avatar.set");
+    expect(sent).toMatchObject({
+      avatar: expect.stringMatching(/^data:image\/(webp|jpeg);base64,/),
+    });
+    await expect.element(screen.getByRole("button", { name: "Change picture" })).toBeVisible();
+    const avatar = sent?.type === "avatar.set" ? sent.avatar : null;
+    const shown = () => document.querySelectorAll<HTMLImageElement>(`img[src="${avatar}"]`);
+    expect(shown()).toHaveLength(1);
+    expect([shown()[0]!.naturalWidth, shown()[0]!.naturalHeight]).toEqual([96, 96]);
+    await screen.getByRole("tab", { name: "Chat" }).click();
+    await vi.waitFor(() => expect(shown(), "in the members list").toHaveLength(1));
+
+    await screen.getByRole("tab", { name: "Settings & invite" }).click();
+    await screen.getByRole("button", { name: "Remove picture" }).click();
+    await expect.element(screen.getByRole("button", { name: "Set picture" })).toBeVisible();
+    expect(member.calls("avatar.set").at(-1)).toEqual({ type: "avatar.set", avatar: null });
+    expect(shown()).toHaveLength(0);
+  });
 });
 
 describe("LanGroupBrowserAppPage", () => {

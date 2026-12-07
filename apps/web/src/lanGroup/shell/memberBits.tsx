@@ -34,8 +34,25 @@ export function PresenceLabel({ presence }: { readonly presence: LanGroupPresenc
   );
 }
 
-/** A person's initial in a rounded square, or the bot glyph for an AI. */
-export function MemberMark({ name, ai = false }: { readonly name: string; readonly ai?: boolean }) {
+/** A person's picture or initial in a rounded square, or the bot glyph for an AI. */
+export function MemberMark({
+  name,
+  avatar,
+  ai = false,
+}: {
+  readonly name: string;
+  readonly avatar?: string | undefined;
+  readonly ai?: boolean;
+}) {
+  if (!ai && avatar !== undefined) {
+    return (
+      <img
+        alt=""
+        src={avatar}
+        className="size-7 shrink-0 rounded-md border border-border object-cover"
+      />
+    );
+  }
   return (
     <span
       aria-hidden
