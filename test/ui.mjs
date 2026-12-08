@@ -356,6 +356,9 @@ const voteApi = (id, name, vote) => send("POST", `/api/updates/${id}/vote`, { na
 const li = (id) => `#updList li[data-update="${id}"]`;
 const actBtn = (pg, id, text) => pg.evaluate((i, t) => { const b = [...document.querySelectorAll(`#updList li[data-update="${i}"] .acts button`)].find((x) => x.textContent === t); if (b) b.click(); return !!b; }, id, text);
 const slot = (pg, id, txt) => pg.waitForFunction((i, t) => [...document.querySelectorAll(`#updList li[data-update="${i}"] .slot`)].some((s) => s.textContent === t), { timeout: 8000, polling: 300 }, id, txt).then(() => true, () => false);
+// The list redraws when fresh data arrives, which can replace a button between puppeteer finding
+// it and clicking it ("Node is either not clickable"). Finding and clicking inside the page cannot.
+const press = (pg, sel) => pg.$eval(sel, (b) => b.click());
 const appears = (pg, sel) => pg.waitForSelector(sel, { timeout: 8000 }).then(() => true, () => false);
 
 let us = await ups();
@@ -377,8 +380,10 @@ const tabOn = await page.$eval("#updTabs .btn.on", (e) => e.dataset.tab);
 const who = await page.$$eval("#updList li.u .note", (n) => n.map((x) => x.textContent));
 check("one click shows the updates I proposed", tabOn === "mine" && who.length > 0 && who.every((t) => t.startsWith("测试员甲（我）")), `${tabOn}, ${who.length} rows`);
 check("the cards I changed are outlined on the canvas", (await page.$$(".upd-mine")).length > 0);
-await page.click('#updTabs [data-tab="all"]');
-await page.click(li(u3.id) + " .uh");
+await press(page, '#updTabs [data-tab="all"]');
+// The panel first shows the list it already had; 测试员乙's update arrives with the fresh load.
+await page.waitForSelector(li(u3.id) + " .uh");
+await press(page, li(u3.id) + " .uh");
 await page.waitForSelector(li(u3.id) + " .diff");
 check("opening an update shows before and after, and marks the card",
   (await page.$eval(li(u3.id) + " .now", (e) => e.textContent)).includes("乙改的") && !(await page.$eval(li(u3.id) + " .was", (e) => e.textContent)).includes("乙改的") &&
@@ -409,7 +414,7 @@ cur3 = (await ups()).find((u) => u.id === u3.id);
 check("a changed vote counts: three in favour passes the update", vr.data.passed === true && cur3.status === "passed" && cur3.passedAt > 0);
 check("a passed update is final", (await voteApi(u3.id, "测试员丙", -1)).status === 409);
 check("the proposer is told it passed", await other.waitForFunction(() => /通过了/.test(document.querySelector("#toast").textContent), { timeout: 8000, polling: 300 }).then(() => true, () => false));
-await page.click('#updTabs [data-tab="passed"]');
+await press(page, '#updTabs [data-tab="passed"]');
 check("it is kept under 已通过", (await appears(page, li(u3.id) + ".passed")) && (await page.$eval(li(u3.id) + " .acts", (e) => e.textContent)).includes("3 票同意"));
 await page.screenshot({ path: SHOTS + "12-passed.png" });
 await page.click("#updClose");
@@ -417,7 +422,7 @@ check("closing the panel removes the outlines", (await page.$$(".upd-mine, .upd-
 
 mark("updates: a new one, live");
 await reader.bringToFront();
-await reader.click('#updTabs [data-tab="all"]');
+await press(reader, '#updTabs [data-tab="all"]');
 await page.bringToFront();
 await page.click('#chapters .btn:nth-child(2)');
 await sleep(1000);

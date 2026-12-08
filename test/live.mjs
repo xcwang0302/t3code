@@ -2,7 +2,7 @@
 import puppeteer from "puppeteer-core";
 import { readFileSync } from "node:fs";
 const PW = readFileSync(new URL("../.edit-password", import.meta.url), "utf8").trim();
-const b = await puppeteer.launch({ executablePath: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", headless: true, args: ["--host-resolver-rules=MAP kanban.lumioi.com 104.21.23.69"] });
+const b = await puppeteer.launch({ executablePath: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", headless: true });
 const errs = [];
 const p = await b.newPage();
 p.on("pageerror", (e) => errs.push(e.message));
