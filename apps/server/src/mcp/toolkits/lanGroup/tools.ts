@@ -114,7 +114,7 @@ const LanGroupReviewVerdictTool = Tool.make("lan_group_review_verdict", {
 
 const LanGroupSendMessageTool = Tool.make("lan_group_send_message", {
   description:
-    "Post a message, such as the conclusion of this conversation, to the chat of a LAN group this machine is in. Everyone in the group sees it as from your owner's AI. `group` is the group's name or id; leave it out in a LAN group task (its own group) or when there is only one group. Write it for people who did not follow this conversation. Returns the message's id, or why the group refused.",
+    "Post a message, such as the conclusion of this conversation, to the chat of a LAN group this machine is in. Everyone in the group sees it as from your owner's AI. `group` is the group's name or id; leave it out when there is only one group. A LAN group task's thread posts only to its own group, and a group AI task's thread not at all. Write it for people who did not follow this conversation. Returns the message's id, or why the group refused.",
   parameters: Schema.Struct({
     group: Schema.optionalKey(TrimmedNonEmptyString),
     text: TrimmedNonEmptyString.check(Schema.isMaxLength(LAN_GROUP_MESSAGE_MAX_LENGTH)),

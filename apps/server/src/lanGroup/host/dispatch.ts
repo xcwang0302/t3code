@@ -323,6 +323,9 @@ export const makeDispatcher = Effect.fn("LanGroupHost.makeDispatcher")(function*
         if (command.replyTo !== null && !(yield* store.messageExists(groupId, command.replyTo))) {
           return yield* invalid("The message this replies to is not in the group.");
         }
+        if (command.fromMyAi === true && caller.client === "browser") {
+          return yield* invalid("A browser member has no AI of its own to post as.");
+        }
         const attachmentIds = command.attachmentIds ?? [];
         if (command.text === "" && attachmentIds.length === 0) {
           return yield* invalid("A message needs some text or a file.");

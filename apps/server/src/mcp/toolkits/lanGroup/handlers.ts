@@ -76,8 +76,26 @@ const runningJob = Effect.fn("mcp.lanGroupRunningJob")(function* (refusal: strin
   return { job, threadId };
 });
 
-/** The group a thread names, else its task's group, else this machine's only group. */
+/** A group task's thread: its own group. Others: the group named, else this machine's only one. */
 const resolveGroup = Effect.fn("mcp.lanGroupResolveGroup")(function* (named: string | undefined) {
+  const scope = yield* McpInvocationContext.McpInvocationContext;
+  const threadId = scope.thread?.threadId;
+  const job =
+    threadId === undefined ? null : yield* (yield* LanGroupJobThreads).runningJob(threadId);
+  if (job !== null) {
+    // The group AI runs on the owner's machine, and what it posts would show as the owner's AI.
+    if (job.ai.type === "group-ai") {
+      return yield* refuse("The group AI reports through its task, not as a message.");
+    }
+    if (
+      named !== undefined &&
+      named !== job.groupId &&
+      named.toLowerCase() !== job.groupName.toLowerCase()
+    ) {
+      return yield* refuse(`A group task posts only to its own group, ${job.groupName}.`);
+    }
+    return job.groupId;
+  }
   const client = yield* LanGroupClient;
   const listed = yield* client.list().pipe(
     Stream.runHead,
@@ -102,11 +120,6 @@ const resolveGroup = Effect.fn("mcp.lanGroupResolveGroup")(function* (named: str
     }
     return found.groupId;
   }
-  const scope = yield* McpInvocationContext.McpInvocationContext;
-  const threadId = scope.thread?.threadId;
-  const job =
-    threadId === undefined ? null : yield* (yield* LanGroupJobThreads).runningJob(threadId);
-  if (job !== null) return job.groupId;
   const only = groups.length === 1 ? groups[0] : undefined;
   if (only === undefined) {
     return yield* refuse(
@@ -236,22 +249,24 @@ export const layer = McpToolAccess.toLayer(LanGroupToolkit, {
       return {};
     }),
   ),
-  lan_group_send_message: McpToolAccess.actsAsCaller((input) =>
-    Effect.gen(function* () {
-      const groupId = yield* resolveGroup(input.group);
-      const uplink = yield* LanGroupUplink;
-      const result = yield* uplink
-        .send(groupId, {
-          type: "message.send",
-          text: input.text,
-          mentions: [],
-          replyTo: null,
-          fromMyAi: true,
-        })
-        .pipe(Effect.mapError((error) => refuse(error.message)));
-      if (result.messageId === undefined)
-        return yield* refuse("The group did not take the message.");
-      return { messageId: result.messageId };
-    }),
+  lan_group_send_message: McpToolAccess.writes(
+    (input) =>
+      Effect.gen(function* () {
+        const groupId = yield* resolveGroup(input.group);
+        const uplink = yield* LanGroupUplink;
+        const result = yield* uplink
+          .send(groupId, {
+            type: "message.send",
+            text: input.text,
+            mentions: [],
+            replyTo: null,
+            fromMyAi: true,
+          })
+          .pipe(Effect.mapError((error) => refuse(error.message)));
+        if (result.messageId === undefined)
+          return yield* refuse("The group did not take the message.");
+        return { messageId: result.messageId };
+      }),
+    { refusal: "post to this machine's LAN groups" },
   ),
 });

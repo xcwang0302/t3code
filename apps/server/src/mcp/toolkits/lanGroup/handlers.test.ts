@@ -86,6 +86,7 @@ const run = (
     readonly failFirst?: boolean;
     readonly job?: LanGroupJob;
     readonly groups?: ReadonlyArray<Pick<LanGroupSummary, "groupId" | "name">>;
+    readonly linked?: boolean;
   } = {},
 ) => {
   const sent: Array<LanGroupCommand> = [];
@@ -111,7 +112,15 @@ const run = (
       issuedAt: 0,
     }),
     Layer.mock(ThreadManagement.ThreadManagementService)({
-      getThreadShell: () => Effect.succeed(liveThreadShell(threadId)),
+      getThreadShell: () =>
+        Effect.succeed({
+          ...liveThreadShell(threadId),
+          ...(options.linked === true
+            ? {
+                linkOrigin: { sessionId: "peer-session", label: "Laptop", access: "auto" as const },
+              }
+            : {}),
+        }),
     }),
     Layer.mock(LanGroupJobThreads)({
       runningJob: (id) => Effect.succeed(id === JOB_THREAD ? (options.job ?? JOB) : null),
@@ -315,8 +324,12 @@ it.effect("posts a thread's conclusion as its owner's AI to the group it names o
       { groupId: GROUP, name: "导出改造小组" },
       { groupId: "group-design" as LanGroupId, name: "设计组" },
     ];
-    const send = (threadId: ThreadId, params: SendParams) => {
-      const session = run(threadId, { groups });
+    const send = (
+      threadId: ThreadId,
+      params: SendParams,
+      options: { readonly job?: LanGroupJob; readonly linked?: boolean } = {},
+    ) => {
+      const session = run(threadId, { groups, ...options });
       return session
         .call(params, "lan_group_send_message")
         .pipe(Effect.map((result) => ({ result, sent: session.sent, sentTo: session.sentTo })));
@@ -342,8 +355,18 @@ it.effect("posts a thread's conclusion as its owner's AI to the group it names o
       },
     ]);
 
-    // A group task's thread posts to its own group.
-    expect((yield* send(JOB_THREAD, { text: "已完成" })).sentTo).toEqual([GROUP]);
+    // A member AI's task thread posts to its own group, and to no other.
+    const mine: LanGroupJob = { ...JOB, ai: { type: "member-ai", memberId: LISI } };
+    expect((yield* send(JOB_THREAD, { text: "已完成" }, { job: mine })).sentTo).toEqual([GROUP]);
+    const across = yield* send(JOB_THREAD, { group: "设计组", text: "x" }, { job: mine });
+    expect(across.result).toMatchObject({ code: "invalid_request" });
+    expect(across.sent).toEqual([]);
+    // The group AI's task thread would post as the owner's AI, so it does not post at all.
+    expect((yield* send(JOB_THREAD, { text: "x" })).sent).toEqual([]);
+    // Work started through a link below full access may not speak for this machine.
+    const linked = yield* send(elsewhere, { group: "设计组", text: "x" }, { linked: true });
+    expect(linked.result).toMatchObject({ code: "capability_denied" });
+    expect(linked.sent).toEqual([]);
     expect((yield* send(elsewhere, { group: "没有的群", text: "x" })).result).toMatchObject({
       code: "invalid_request",
     });

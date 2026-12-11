@@ -866,6 +866,21 @@ it.live("a browser join sets a strict session cookie, and writes need the group'
         }),
       });
       expect(presence.status).toBe(403);
+      const asAi = yield* raw(`${origin}${LAN_GROUP_HOST_PREFIX}/command`, {
+        method: "POST",
+        headers: { cookie, origin, "content-type": "application/json" },
+        body: toJson({
+          requestId: "b5",
+          command: {
+            type: "message.send",
+            text: "as an AI",
+            mentions: [],
+            replyTo: null,
+            fromMyAi: true,
+          },
+        }),
+      });
+      expect(asAi.status).toBe(400);
     }),
   ),
 );
