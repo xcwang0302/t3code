@@ -14105,6 +14105,8 @@
   "009ca870271b78bc": "Add a task…",
   "92399606af0a2f73": "Add a sub-requirement…",
   "af18163943ccdb2d": "Archive",
+  "55512be155f64b53": "Archive “{title}”",
+  "0bef5058a25cfcd8": "Archive",
   "eae439c120725de6": "Move “{title}” up",
   "f4e2fee8133d1cc7": "Move “{title}” down",
   "4ca3702c1a329fb4": "None, a requirement of its own",

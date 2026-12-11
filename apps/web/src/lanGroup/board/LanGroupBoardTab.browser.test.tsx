@@ -980,4 +980,21 @@ describe("LanGroupBoardTab", () => {
       .element(panel.getByRole("button", { name: "Move “写导出使用说明” down" }))
       .toBeVisible();
   });
+
+  it("archives a done task from the requirement's task list, and only a done one", async () => {
+    using group = fakeGroup("zhangsan", false, asIs, asIs);
+    await page.viewport(1240, 860);
+    await using _screen = await render(
+      <Board initial={{ type: "requirement", requirementId: "req-excel-export" as never }} />,
+    );
+
+    const panel = detail();
+    await panel.getByRole("button", { name: "写导出使用说明", exact: true }).hover();
+    await expect
+      .element(panel.getByRole("button", { name: "Archive “写导出使用说明”" }))
+      .not.toBeInTheDocument();
+    await panel.getByRole("button", { name: "确认导出字段", exact: true }).hover();
+    await panel.getByRole("button", { name: "Archive “确认导出字段”" }).click();
+    expect(group.seen).toEqual([{ type: "task.delete", taskId: "task-fields" }]);
+  });
 });
