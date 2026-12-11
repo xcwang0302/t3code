@@ -1,13 +1,18 @@
 import {
   LAN_GROUP_RETURN_REASON_MAX_LENGTH,
+  LAN_GROUP_SNAPSHOT_MESSAGE_LIMIT,
   LAN_GROUP_TASK_CHANGE_PROPOSALS_MAX,
   LanGroupAttachmentId,
+  LanGroupId,
+  LanGroupMessageId,
   LanGroupReviewReturn,
   LanGroupTaskChangeId,
   LanGroupTaskId,
   OrchestratorMcpFailure,
   TrimmedNonEmptyString,
   TrimmedString,
+  IsoDateTime,
+  NonNegativeInt,
 } from "@t3tools/contracts";
 import * as Digest from "effect/crypto/Digest";
 import * as Schema from "effect/Schema";
@@ -110,8 +115,40 @@ const LanGroupReviewVerdictTool = Tool.make("lan_group_review_verdict", {
   .annotate(Tool.OpenWorld, true)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenOutsideLanGroupJobThreads);
 
+const LanGroupReadMessagesTool = Tool.make("lan_group_read_messages", {
+  description: `Read the newest chat messages of a LAN group this machine is in, oldest first. \`group\` is the group's name or id; leave it out in a LAN group task (its own group) or when there is only one group. \`limit\` defaults to 50, at most ${LAN_GROUP_SNAPSHOT_MESSAGE_LIMIT}. Returns each message's author as the group names them and its text as sent, or why the group cannot be read.`,
+  parameters: Schema.Struct({
+    group: Schema.optionalKey(TrimmedNonEmptyString),
+    limit: Schema.optionalKey(
+      Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: LAN_GROUP_SNAPSHOT_MESSAGE_LIMIT })),
+    ),
+  }),
+  success: Schema.Struct({
+    group: Schema.Struct({ id: LanGroupId, name: Schema.String }),
+    messages: Schema.Array(
+      Schema.Struct({
+        id: LanGroupMessageId,
+        seq: NonNegativeInt,
+        author: Schema.String,
+        text: Schema.String,
+        files: Schema.optionalKey(Schema.Array(Schema.String)),
+        replyTo: Schema.optionalKey(LanGroupMessageId),
+        createdAt: IsoDateTime,
+      }),
+    ),
+  }),
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies: [McpInvocationContext.McpInvocationContext, LanGroupJobThreads, LanGroupClient],
+})
+  .annotate(Tool.Readonly, true)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.OpenWorld, true)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
 export const LanGroupToolkit = Toolkit.make(
   LanGroupDelegateTool,
   LanGroupProposeTaskChangeTool,
   LanGroupReviewVerdictTool,
+  LanGroupReadMessagesTool,
 );

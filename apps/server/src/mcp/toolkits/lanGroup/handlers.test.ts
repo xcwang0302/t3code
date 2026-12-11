@@ -73,18 +73,55 @@ interface VerdictParams {
   readonly reason?: string;
 }
 
+interface ReadParams {
+  readonly group?: string;
+  readonly limit?: number;
+}
+
 const run = (
   threadId: ThreadId,
-  options: { readonly failFirst?: boolean; readonly job?: LanGroupJob } = {},
+  options: {
+    readonly failFirst?: boolean;
+    readonly job?: LanGroupJob;
+    readonly groups?: ReadonlyArray<string>;
+  } = {},
 ) => {
   const sent: Array<LanGroupCommand> = [];
   let failNext = options.failFirst === true;
+  const message = (seq: number, author: object, text: string, extra: object = {}) => ({
+    id: `message-${seq}`,
+    seq,
+    author,
+    text,
+    mentions: [],
+    replyTo: null,
+    card: null,
+    createdAt: `2026-12-04T01:0${seq}:00.000Z`,
+    updatedAt: `2026-12-04T01:0${seq}:00.000Z`,
+    ...extra,
+  });
   const snapshot = {
+    group: { id: GROUP, name: "导出改造小组" },
     members: [
       { id: LISI, name: "李四", ai: { status: "idle" } },
       { id: "member-xiaowang", name: "小王", ai: null },
     ],
+    messages: [
+      message(1, { type: "member", memberId: LISI }, "导出要支持 CSV"),
+      message(2, { type: "group-ai" }, "好的，我来拆任务", { replyTo: "message-1" }),
+      message(3, { type: "member-ai", memberId: LISI }, "", {
+        attachments: [{ id: "file-1", name: "导出.png", mimeType: "image/png", bytes: 10 }],
+      }),
+    ],
   } as unknown as LanGroupSnapshot;
+  const groups = (options.groups ?? ["导出改造小组"]).map((name, index) => ({
+    groupId: index === 0 ? GROUP : `group-${index}`,
+    name,
+    role: "member",
+    connection: "connected",
+    unread: 0,
+    mentions: 0,
+  }));
   const layerDependencies = Layer.mergeAll(
     Layer.succeed(McpInvocationContext.McpInvocationContext, {
       environmentId: EnvironmentId.make("environment:lan"),
@@ -106,6 +143,7 @@ const run = (
     }),
     Layer.mock(LanGroupClient)({
       subscribe: () => Stream.make({ type: "snapshot" as const, snapshot }),
+      list: () => Stream.make({ groups, pendingAiRequests: 0 } as never),
     }),
     Layer.mock(LanGroupUplink)({
       send: (_groupId, command) => {
@@ -127,11 +165,12 @@ const run = (
     Layer.provideMerge(layerDependencies),
   );
   const call = (
-    params: DelegateParams | ProposeParams | VerdictParams,
+    params: DelegateParams | ProposeParams | VerdictParams | ReadParams,
     tool:
       | "lan_group_delegate"
       | "lan_group_propose_task_change"
-      | "lan_group_review_verdict" = "lan_group_delegate",
+      | "lan_group_review_verdict"
+      | "lan_group_read_messages" = "lan_group_delegate",
   ) =>
     Effect.gen(function* () {
       const toolkit = yield* LanGroupToolkit;
@@ -285,5 +324,61 @@ it.effect("gives a review's verdict only from a thread reviewing, with a reason 
       { type: "job.review", jobId: JOB.id, verdict: "return", reason: "金额丢了小数" },
       { type: "job.review", jobId: JOB.id, verdict: "pass", reason: "" },
     ]);
+  }),
+);
+
+it.effect("reads a group's chat from any thread, as the group shows it", () =>
+  Effect.gen(function* () {
+    const other = ThreadId.make("thread:someone-else");
+    const { call } = run(other);
+    expect(yield* call({}, "lan_group_read_messages")).toEqual({
+      group: { id: GROUP, name: "导出改造小组" },
+      messages: [
+        {
+          id: "message-1",
+          seq: 1,
+          author: "李四",
+          text: "导出要支持 CSV",
+          createdAt: "2026-12-04T01:01:00.000Z",
+        },
+        {
+          id: "message-2",
+          seq: 2,
+          author: "Group AI",
+          text: "好的，我来拆任务",
+          replyTo: "message-1",
+          createdAt: "2026-12-04T01:02:00.000Z",
+        },
+        {
+          id: "message-3",
+          seq: 3,
+          author: "李四's AI",
+          text: "",
+          files: ["导出.png"],
+          createdAt: "2026-12-04T01:03:00.000Z",
+        },
+      ],
+    });
+    expect(yield* call({ limit: 1 }, "lan_group_read_messages")).toMatchObject({
+      messages: [{ id: "message-3" }],
+    });
+
+    // With several groups, a thread names one; a group task's thread reads its own.
+    const several = run(other, { groups: ["导出改造小组", "势必修好T3"] });
+    expect(yield* several.call({}, "lan_group_read_messages")).toMatchObject({
+      code: "invalid_request",
+    });
+    expect(yield* several.call({ group: "导出改造小组" }, "lan_group_read_messages")).toMatchObject(
+      {
+        group: { id: GROUP },
+      },
+    );
+    expect(yield* several.call({ group: "没有这个群" }, "lan_group_read_messages")).toMatchObject({
+      code: "invalid_request",
+    });
+    const job = run(JOB_THREAD, { groups: ["导出改造小组", "势必修好T3"] });
+    expect(yield* job.call({}, "lan_group_read_messages")).toMatchObject({
+      group: { id: GROUP },
+    });
   }),
 );
