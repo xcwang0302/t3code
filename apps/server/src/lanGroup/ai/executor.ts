@@ -1,5 +1,6 @@
 import {
   CommandId,
+  LanGroupAiQuestion,
   LanGroupAutoAcceptEntry,
   LanGroupError,
   LanGroupId,
@@ -126,6 +127,7 @@ const writeSelection = Schema.encodeEffect(SelectionJson);
 const GroupsJson = Schema.fromJsonString(Schema.Array(LanGroupPersonalAiGroupSettings));
 const readGroups = Schema.decodeOption(GroupsJson);
 const writeGroups = Schema.encodeEffect(GroupsJson);
+const readQuestion = Schema.decodeOption(Schema.fromJsonString(LanGroupAiQuestion));
 const RequestJson = Schema.fromJsonString(LanGroupJobRequest);
 const readRequest = Schema.decodeEffect(RequestJson);
 const writeRequest = Schema.encodeEffect(RequestJson);
@@ -1046,6 +1048,22 @@ export const makeExecutor = Effect.gen(function* () {
         groupName: job.groupName,
       });
     }
+    // Someone my AI turned down for a question is told to ask me to add them: they must be here.
+    const askers = yield* sql<{ readonly question: string }>`
+      SELECT question FROM lan_group_ai_questions ORDER BY received_at DESC LIMIT ${REQUESTS_SHOWN}
+    `;
+    for (const row of askers) {
+      const question = Option.getOrNull(readQuestion(row.question));
+      if (question === null || question.askedBy.memberId === question.to) continue;
+      const key = `${question.groupId}:${question.askedBy.memberId}`;
+      if (known.has(key)) continue;
+      known.set(key, {
+        groupId: question.groupId,
+        memberId: question.askedBy.memberId,
+        name: question.askedBy.name,
+        groupName: question.groupName,
+      });
+    }
     return {
       settings,
       requests,
@@ -1291,6 +1309,7 @@ export const makeExecutor = Effect.gen(function* () {
     personalAi: { subscribe, update, decide, answer, offered },
     // What a question to my AI shares with its jobs.
     readSettings,
+    changed,
     fileIntoGroupFolder,
     newestRunReply,
   };

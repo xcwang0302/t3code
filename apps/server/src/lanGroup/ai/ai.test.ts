@@ -3177,6 +3177,14 @@ it.effect("passes a question to a member's AI and posts its answer as that AI's 
       );
       assert.strictEqual(world.drafts.length, 0);
 
+      // A machine that was away gets it again until it is answered.
+      world.published.length = 0;
+      yield* ai.jobs.resendPending(GROUP, LISI);
+      yield* ai.jobs.resendPending(GROUP, XIAOWANG);
+      assert.deepStrictEqual(world.published, [
+        { event: { type: "ai.question", question }, to: LISI },
+      ]);
+
       // 李四's machine: their own question starts a thread in their project and answers from it.
       yield* ai.personal.update({ enabled: true, projectId: PROJECT, autoAcceptFrom: [] });
       yield* ai.jobs.receive(GROUP, { type: "ai.question", question });
@@ -3212,7 +3220,7 @@ it.effect("passes a question to a member's AI and posts its answer as that AI's 
         [[{ type: "member-ai", memberId: LISI }, "支持，用 page 和 pageSize 两个参数。", asked.id]],
       );
 
-      // A machine that was away gets only the questions still unanswered.
+      // Once answered, it is not sent again.
       world.published.length = 0;
       yield* ai.jobs.resendPending(GROUP, LISI);
       assert.strictEqual(world.published.length, 0);
@@ -3243,10 +3251,13 @@ it.effect("a member's AI answers someone its owner does not trust with how to al
   ),
 );
 
-it.effect("the group AI does not ask the AI of a member who has none", () =>
+it.effect("the group AI does not ask the AI of a member in a browser, who has none", () =>
   run(({ world }) =>
     Effect.gen(function* () {
       const ai = yield* buildAi;
+      world.members = world.members.map((entry) =>
+        entry.id === XIAOWANG ? { ...entry, client: "browser" } : entry,
+      );
       world.modelAnswer = JSON.stringify({
         reply: "我去问。",
         askAi: { memberId: XIAOWANG, question: "进度？" },

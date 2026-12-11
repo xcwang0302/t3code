@@ -1531,3 +1531,44 @@ it.live("李四 asks the group AI to ask his AI; it answers from his machine in 
     }),
   ).pipe(Effect.provide(NodeServices.layer)),
 );
+
+it.live("the owner asks the group AI to ask her own AI, on the host, in a new group", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const zhang = yield* makeMachine({
+        name: "zhangsan",
+        projectId: ProjectId.make("project-export-zhangsan"),
+        projectTitle: "数据导出服务",
+        branch: "t3code/export-excel",
+      });
+      const host = yield* buildNode(zhang);
+      const { groupId } = yield* host.client.create({ name: GROUP_NAME, ownerName: "张三" });
+      const owner = yield* host.bus.ownerMemberId(groupId);
+      yield* host.personalAi.update({
+        enabled: true,
+        projectId: zhang.projectId,
+        autoAcceptFrom: [],
+      });
+      zhang.answer = JSON.stringify({
+        reply: "已转问你的 AI。",
+        askAi: { memberId: owner, question: "导出接口支持分页吗？" },
+      });
+      const { messageId } = yield* send(host, groupId, {
+        type: "message.send",
+        text: "@群AI 帮我问问我的 AI：导出接口支持分页吗？",
+        mentions: [{ type: "group-ai" }],
+        replyTo: null,
+      });
+      const launched = yield* waitFor(zhang.launched, "my AI to start on the question", () => true);
+      yield* finishRun(zhang, zhang.threadsByCommand.get(launched.commandId)!, "支持分页。");
+      const answer = yield* untilView(host, groupId, "the answer in the group", (view) =>
+        view.messages.find((entry) => entry.author.type === "member-ai"),
+      );
+      expect([answer.author, answer.text, answer.replyTo]).toEqual([
+        { type: "member-ai", memberId: owner },
+        "支持分页。",
+        messageId,
+      ]);
+    }),
+  ).pipe(Effect.provide(NodeServices.layer)),
+);

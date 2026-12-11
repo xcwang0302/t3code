@@ -37,8 +37,6 @@ import { clip, jobRunOf, questionPrompt, RUN_ENDED_UNFINISHED } from "./logic.ts
 import type { ChosenModel } from "./modelChoice.ts";
 import { LanGroupAiThreadDefaults } from "./threadDefaults.ts";
 
-/** A question nobody answered in this long is not sent again; asking again is simpler. */
-const QUESTION_TTL = Duration.hours(24);
 const CATCH_UP_EVERY = Duration.minutes(1);
 const ANSWER_MAX = 8_000;
 
@@ -90,7 +88,7 @@ export class LanGroupAiQuestions extends Context.Service<
 export const makeQuestions = Effect.fn("LanGroupAiQuestions.make")(function* (
   executor: Pick<
     Effect.Success<typeof makeExecutor>,
-    "readSettings" | "fileIntoGroupFolder" | "newestRunReply"
+    "readSettings" | "changed" | "fileIntoGroupFolder" | "newestRunReply"
   >,
 ) {
   const sql = yield* SqlClient.SqlClient;
@@ -191,11 +189,9 @@ export const makeQuestions = Effect.fn("LanGroupAiQuestions.make")(function* (
     groupId: LanGroupId,
     memberId: LanGroupMemberId,
   ) {
-    const since = DateTime.formatIso(DateTime.subtractDuration(yield* DateTime.now, QUESTION_TTL));
     const rows = yield* sql<{ readonly question: string }>`
       SELECT question FROM lan_group_member_questions
       WHERE group_id = ${groupId} AND member_id = ${memberId} AND answered = 0
-        AND created_at >= ${since}
     `.pipe(Effect.orDie);
     for (const row of rows) {
       const question = yield* readQuestion(row.question).pipe(Effect.orDie);
@@ -312,7 +308,8 @@ export const makeQuestions = Effect.fn("LanGroupAiQuestions.make")(function* (
   const follow = Effect.fn("LanGroupAiQuestions.follow")(function* (row: AskedRow) {
     if (row.thread_id === null) return;
     const threadId = ThreadId.make(row.thread_id);
-    const shell = yield* threads.getThreadShell(threadId).pipe(Effect.orElseSucceed(() => null));
+    // A shell that could not be read is tried again by the catch-up; only a gone one settles.
+    const shell = yield* threads.getThreadShell(threadId);
     if (shell === null || shell.deletedAt !== null) {
       return yield* settle(row, "My thread for this question was deleted before I answered.");
     }
@@ -323,7 +320,11 @@ export const makeQuestions = Effect.fn("LanGroupAiQuestions.make")(function* (
       const reply = (yield* executor.newestRunReply(threadId, run.id))?.trim() ?? "";
       return yield* settle(row, reply === "" ? "I finished without an answer." : reply);
     }
-    if (RUN_ENDED_UNFINISHED.has(run.status)) {
+    // A run the server restarts after coming back is not the end of it.
+    if (
+      RUN_ENDED_UNFINISHED.has(run.status) &&
+      !(yield* orchestrator.restartContinuationPending(run))
+    ) {
       yield* settle(row, "I stopped before I could answer. Please ask again.");
     }
   });
@@ -339,7 +340,7 @@ export const makeQuestions = Effect.fn("LanGroupAiQuestions.make")(function* (
       .pipe(Effect.result);
     if (sent._tag === "Failure") {
       // Sent again by the catch-up; a question the host no longer has is dropped.
-      if (sent.failure.code !== "not-found" && sent.failure.code !== "forbidden") {
+      if (sent.failure.code !== "not-found") {
         yield* Effect.logWarning("LAN group answer not delivered", {
           questionId: row.question_id,
           cause: sent.failure,
@@ -384,6 +385,8 @@ export const makeQuestions = Effect.fn("LanGroupAiQuestions.make")(function* (
         RETURNING question_id
       `;
       if (inserted.length === 0) return;
+      // The asker may now be someone to add to my list.
+      yield* executor.changed;
       yield* background.run("question", advance(groupId, question.id));
     },
     Effect.catchCause((cause) => Effect.logWarning("LAN group question not received", { cause })),

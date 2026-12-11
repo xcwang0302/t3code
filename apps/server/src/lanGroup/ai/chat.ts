@@ -443,7 +443,8 @@ export const makeChat = Effect.fn("LanGroupAiChat.make")(function* (
     const to = members.find((member) => member.id === askAi.memberId);
     const askedBy = members.find((member) => member.id === authorId);
     if (askedBy === undefined) return;
-    if (to === undefined || to.ai === null) {
+    // Whether its AI is on is the member's machine's to say: it answers that it is off.
+    if (to === undefined || to.client !== "desktop") {
       return yield* post(
         `${to?.name ?? "That member"} has no AI of their own in this group, so I could not ask it.`,
       );
