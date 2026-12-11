@@ -132,6 +132,8 @@ const makeMachine = Effect.fn("test.makeMachine")(function* (input: {
   return {
     ...input,
     launches: [] as Array<ThreadLaunch.ThreadLaunchInput>,
+    /** The same launches, to wait on. */
+    launched: yield* Queue.unbounded<ThreadLaunch.ThreadLaunchInput>(),
     followUps: [] as Array<ThreadManagement.ThreadManagementSendInput>,
     /** The same messages, to wait on. */
     sent: yield* Queue.unbounded<ThreadManagement.ThreadManagementSendInput>(),
@@ -182,6 +184,7 @@ const layerOutside = (machine: Machine) => {
       launch: (input) =>
         Effect.sync(() => {
           machine.launches.push(input);
+          Queue.offerUnsafe(machine.launched, input);
           const existing = machine.threadsByCommand.get(input.commandId);
           if (existing !== undefined) {
             return { threadId: ThreadId.make(existing), resumed: true } as never;
@@ -1486,4 +1489,86 @@ it.live("a task change 李四's AI proposes is made once 张三 agrees, and not 
       );
     }),
   ),
+);
+
+it.live("李四 asks the group AI to ask his AI; it answers from his machine in the group", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { zhang, li, host, member, groupId, lisi } = yield* twoMachines();
+      zhang.answer = JSON.stringify({
+        reply: "好的，已转问李四的 AI，答复会发在这里。",
+        askAi: { memberId: lisi, question: "导出接口支持分页吗？" },
+      });
+      const { messageId } = yield* send(member, groupId, {
+        type: "message.send",
+        text: "@群AI 帮我问问我的 AI：导出接口支持分页吗？",
+        mentions: [{ type: "group-ai" }],
+        replyTo: null,
+      });
+      assert(messageId !== undefined);
+      const launched = yield* waitFor(
+        li.launched,
+        "李四's AI to start on the question",
+        () => true,
+      );
+      expect(launched.initialMessage?.text).toContain("导出接口支持分页吗？");
+      expect(launched.workspaceStrategy).toEqual({ type: "root" });
+      const thread = li.threadsByCommand.get(launched.commandId)!;
+      yield* finishRun(li, thread, "支持，用 page 和 pageSize 两个参数。");
+      const answer = yield* untilView(host, groupId, "the answer in the group", (view) =>
+        view.messages.find((entry) => entry.author.type === "member-ai"),
+      );
+      expect([answer.author, answer.text, answer.replyTo]).toEqual([
+        { type: "member-ai", memberId: lisi },
+        "支持，用 page 和 pageSize 两个参数。",
+        messageId,
+      ]);
+      const seen = yield* untilView(member, groupId, "the answer on 李四's machine", (view) =>
+        view.messages.find((entry) => entry.id === answer.id),
+      );
+      expect(seen.text).toBe(answer.text);
+      expect((yield* viewOf(host, groupId)).tasks).toEqual([]);
+    }),
+  ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live("the owner asks the group AI to ask her own AI, on the host, in a new group", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const zhang = yield* makeMachine({
+        name: "zhangsan",
+        projectId: ProjectId.make("project-export-zhangsan"),
+        projectTitle: "数据导出服务",
+        branch: "t3code/export-excel",
+      });
+      const host = yield* buildNode(zhang);
+      const { groupId } = yield* host.client.create({ name: GROUP_NAME, ownerName: "张三" });
+      const owner = yield* host.bus.ownerMemberId(groupId);
+      yield* host.personalAi.update({
+        enabled: true,
+        projectId: zhang.projectId,
+        autoAcceptFrom: [],
+      });
+      zhang.answer = JSON.stringify({
+        reply: "已转问你的 AI。",
+        askAi: { memberId: owner, question: "导出接口支持分页吗？" },
+      });
+      const { messageId } = yield* send(host, groupId, {
+        type: "message.send",
+        text: "@群AI 帮我问问我的 AI：导出接口支持分页吗？",
+        mentions: [{ type: "group-ai" }],
+        replyTo: null,
+      });
+      const launched = yield* waitFor(zhang.launched, "my AI to start on the question", () => true);
+      yield* finishRun(zhang, zhang.threadsByCommand.get(launched.commandId)!, "支持分页。");
+      const answer = yield* untilView(host, groupId, "the answer in the group", (view) =>
+        view.messages.find((entry) => entry.author.type === "member-ai"),
+      );
+      expect([answer.author, answer.text, answer.replyTo]).toEqual([
+        { type: "member-ai", memberId: owner },
+        "支持分页。",
+        messageId,
+      ]);
+    }),
+  ).pipe(Effect.provide(NodeServices.layer)),
 );

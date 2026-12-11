@@ -46,6 +46,19 @@ describe("grade", () => {
     ).toBe(false);
   });
 
+  it("wants the question sent to the right AI, and none for a person", () => {
+    const mine = expectOf("ask-my-ai");
+    const ask = (memberId: string) =>
+      answer({ reply: "已转问", askAi: { memberId, question: "每批多少行？" } });
+    expect(grade(mine, ask("member-xiaoli")).pass).toBe(true);
+    expect(grade(mine, ask("member-dongfeng")).why).toEqual([
+      "asked member-dongfeng, not member-xiaoli",
+    ]);
+    const person = expectOf("ask-the-person-not-the-ai");
+    expect(grade(person, answer({ reply: "我没法替你问人" })).pass).toBe(true);
+    expect(grade(person, ask("member-dongfeng")).pass).toBe(false);
+  });
+
   it("requires exactly the requested task and reviewer", () => {
     const want = expectOf("edit-runs-as-operation");
     const change = {

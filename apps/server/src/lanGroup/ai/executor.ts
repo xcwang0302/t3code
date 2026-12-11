@@ -1,5 +1,6 @@
 import {
   CommandId,
+  LanGroupAiQuestion,
   LanGroupAutoAcceptEntry,
   LanGroupError,
   LanGroupId,
@@ -45,7 +46,7 @@ import * as ThreadLaunch from "../../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagement from "../../orchestration-v2/ThreadManagementService.ts";
 import { forkParked, ServerActivation } from "../../serverActivation.ts";
 import * as ThreadFolders from "../../threadFolders/ThreadFolderService.ts";
-import type { LanGroupJobEvent } from "../ports/LanGroupAi.ts";
+import type { LanGroupJobWorkEvent } from "../ports/LanGroupAi.ts";
 import { LanGroupBus } from "../ports/LanGroupBus.ts";
 import { LanGroupUplink } from "../ports/LanGroupUplink.ts";
 import { ensureLanGroupAiSchema } from "./aiSchema.ts";
@@ -126,6 +127,7 @@ const writeSelection = Schema.encodeEffect(SelectionJson);
 const GroupsJson = Schema.fromJsonString(Schema.Array(LanGroupPersonalAiGroupSettings));
 const readGroups = Schema.decodeOption(GroupsJson);
 const writeGroups = Schema.encodeEffect(GroupsJson);
+const readQuestion = Schema.decodeOption(Schema.fromJsonString(LanGroupAiQuestion));
 const RequestJson = Schema.fromJsonString(LanGroupJobRequest);
 const readRequest = Schema.decodeEffect(RequestJson);
 const writeRequest = Schema.encodeEffect(RequestJson);
@@ -459,7 +461,7 @@ export const makeExecutor = Effect.gen(function* () {
 
   /** Files a job's new thread under a sidebar folder named after the group, made once. */
   const fileIntoGroupFolder = Effect.fn("LanGroupJobs.fileIntoGroupFolder")(function* (
-    job: LanGroupJob,
+    job: Pick<LanGroupJob, "groupId" | "groupName">,
     threadId: ThreadId,
   ) {
     const folderId = ThreadFolderId.make(`folder:lan-group:${job.groupId}`);
@@ -953,7 +955,7 @@ export const makeExecutor = Effect.gen(function* () {
   const withdraw = (jobId: LanGroupJobId) => lock.withPermit(withdrawNow(jobId));
 
   const receive = Effect.fn("LanGroupJobs.receive")(
-    function* (groupId: LanGroupId, event: LanGroupJobEvent) {
+    function* (groupId: LanGroupId, event: LanGroupJobWorkEvent) {
       switch (event.type) {
         case "job.withdrawn":
           yield* withdraw(event.jobId);
@@ -1044,6 +1046,22 @@ export const makeExecutor = Effect.gen(function* () {
         memberId: job.requestedBy.memberId,
         name: job.requestedBy.name,
         groupName: job.groupName,
+      });
+    }
+    // Someone my AI turned down for a question is told to ask me to add them: they must be here.
+    const askers = yield* sql<{ readonly question: string }>`
+      SELECT question FROM lan_group_ai_questions ORDER BY received_at DESC LIMIT ${REQUESTS_SHOWN}
+    `;
+    for (const row of askers) {
+      const question = Option.getOrNull(readQuestion(row.question));
+      if (question === null || question.askedBy.memberId === question.to) continue;
+      const key = `${question.groupId}:${question.askedBy.memberId}`;
+      if (known.has(key)) continue;
+      known.set(key, {
+        groupId: question.groupId,
+        memberId: question.askedBy.memberId,
+        name: question.askedBy.name,
+        groupName: question.groupName,
       });
     }
     return {
@@ -1289,5 +1307,10 @@ export const makeExecutor = Effect.gen(function* () {
     runningJob,
     resumeWaiting: (groupId: LanGroupId) => resumeWaiting(groupId).pipe(Effect.ignoreCause),
     personalAi: { subscribe, update, decide, answer, offered },
+    // What a question to my AI shares with its jobs.
+    readSettings,
+    changed,
+    fileIntoGroupFolder,
+    newestRunReply,
   };
 });

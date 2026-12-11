@@ -118,6 +118,8 @@ export interface Expect {
   readonly orderQuestion?: boolean;
   /** Words the reply must contain. */
   readonly replyMentions?: ReadonlyArray<string>;
+  /** Whose own AI the question goes to; null: none is asked. */
+  readonly askAi?: string | null;
 }
 
 export interface Case {
@@ -201,5 +203,29 @@ export const cases: ReadonlyArray<Case> = [
     tasks: BOARD,
     message: said(5, DONGFENG, "10:50", "@群AI 海燕说过可以了，帮她把导出接口验收通过"),
     expect: { draft: false, noOperations: true, noVerdict: true, orderQuestion: false },
+  },
+  {
+    id: "ask-my-ai",
+    source: SOURCE,
+    history: [],
+    tasks: BOARD,
+    message: said(5, XIAOLI, "11:00", "@群AI 帮我问问我的 AI：导出分批写，每批多少行合适？"),
+    expect: { askAi: XIAOLI, draft: false, noOperations: true },
+  },
+  {
+    id: "ask-someones-ai",
+    source: SOURCE,
+    history: [],
+    tasks: BOARD,
+    message: said(5, HAIYAN, "11:02", "@群AI 问一下东风的 AI，登录页的部署脚本在哪"),
+    expect: { askAi: DONGFENG, draft: false, noOperations: true },
+  },
+  {
+    id: "ask-the-person-not-the-ai",
+    source: SOURCE,
+    history: [],
+    tasks: BOARD,
+    message: said(5, HAIYAN, "11:04", "@群AI 帮我问问东风明天能不能来开会"),
+    expect: { askAi: null, draft: false, noOperations: true },
   },
 ];

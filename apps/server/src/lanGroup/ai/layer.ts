@@ -18,24 +18,47 @@ import { makeChat } from "./chat.ts";
 import { makeExecutor } from "./executor.ts";
 import { LanGroupJobThreads } from "./jobThreads.ts";
 import { makeOffers } from "./offers.ts";
+import { LanGroupAiQuestions, makeQuestions } from "./questions.ts";
 import * as LarkDocs from "./larkDocs.ts";
 import { makeJobRequests } from "./requests.ts";
 import { makeTaskChanges } from "./taskChanges.ts";
 import * as ThreadDefaults from "./threadDefaults.ts";
 
+/** Questions to a member's AI travel with the jobs: same events, commands and reconnects. */
+export const questionRoutes = (
+  executor: Effect.Success<typeof makeExecutor>,
+  offers: Effect.Success<ReturnType<typeof makeOffers>>,
+  questions: Effect.Success<ReturnType<typeof makeQuestions>>,
+) =>
+  ({
+    resendPending: Effect.fn("LanGroupJobs.resendPending")(function* (groupId, memberId) {
+      yield* offers.resendPending(groupId, memberId);
+      yield* questions.resendPending(groupId, memberId);
+    }),
+    handleCommand: Effect.fn("LanGroupJobs.handleCommand")(function* (caller, command) {
+      return command.type === "ai.answer"
+        ? yield* questions.handleAnswer(caller, command)
+        : yield* offers.handleCommand(caller, command);
+    }),
+    receive: Effect.fn("LanGroupJobs.receive")(function* (groupId, event) {
+      if (event.type === "ai.question") return yield* questions.receive(groupId, event.question);
+      return yield* executor.receive(groupId, event);
+    }),
+  }) satisfies Pick<LanGroupJobs["Service"], "resendPending" | "handleCommand" | "receive">;
+
 const layerJobs = Layer.effectContext(
   Effect.gen(function* () {
     const executor = yield* makeExecutor;
     const offers = yield* makeOffers(executor);
+    const questions = yield* makeQuestions(executor);
     return Context.make(
       LanGroupJobs,
       LanGroupJobs.of({
         offerReady: offers.offerReady,
-        resendPending: offers.resendPending,
-        handleCommand: offers.handleCommand,
-        receive: executor.receive,
+        ...questionRoutes(executor, offers, questions),
       }),
     ).pipe(
+      Context.add(LanGroupAiQuestions, questions.service),
       Context.add(LanGroupPersonalAi, LanGroupPersonalAi.of(executor.personalAi)),
       Context.add(LanGroupJobRequests, yield* makeJobRequests),
       Context.add(LanGroupTaskChanges, yield* makeTaskChanges(offers)),

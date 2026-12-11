@@ -67,6 +67,8 @@ import { makeAiActions } from "./actions.ts";
 import * as Attachments from "./attachments.ts";
 import * as Background from "./background.ts";
 import { makeChat } from "./chat.ts";
+import { questionRoutes } from "./layer.ts";
+import { LanGroupAiQuestions, makeQuestions } from "./questions.ts";
 import { makeExecutor } from "./executor.ts";
 import { jobThreadId } from "./jobThreads.ts";
 import type { ChosenModel } from "./modelChoice.ts";
@@ -562,6 +564,15 @@ function makeWorld() {
         ),
     }),
     Layer.mock(LanGroupAiThreadDefaults)({
+      forQuestion: (_projectId, chosen) =>
+        Effect.sync(() => world.chosen.push(chosen)).pipe(
+          Effect.as({
+            modelSelection: { instanceId: "codex", model: "gpt" } as never,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            workspaceStrategy: { type: "root" },
+          } as const),
+        ),
       forProject: (_projectId, baseBranch, chosen) =>
         Effect.sync(() => world.chosen.push(chosen)).pipe(
           Effect.as({
@@ -590,14 +601,15 @@ const buildAi = Effect.gen(function* () {
   return yield* Effect.gen(function* () {
     const executor = yield* makeExecutor;
     const offers = yield* makeOffers(executor);
+    const questions = yield* makeQuestions(executor);
     const jobs = LanGroupJobs.of({
       offerReady: offers.offerReady,
-      resendPending: offers.resendPending,
-      handleCommand: offers.handleCommand,
-      receive: executor.receive,
+      ...questionRoutes(executor, offers, questions),
     });
     const actions = yield* makeAiActions;
-    const chat = yield* makeChat(actions);
+    const chat = yield* makeChat(actions).pipe(
+      Effect.provideService(LanGroupAiQuestions, questions.service),
+    );
     return {
       jobs,
       chat,
@@ -605,7 +617,8 @@ const buildAi = Effect.gen(function* () {
       requests: yield* makeJobRequests,
       runningJob: executor.runningJob,
       personal: executor.personalAi,
-      onDomainEvent: executor.onDomainEvent,
+      onDomainEvent: (event: Parameters<typeof executor.onDomainEvent>[0]) =>
+        executor.onDomainEvent(event).pipe(Effect.andThen(questions.onDomainEvent(event))),
       drain: background.drain,
     };
   }).pipe(Effect.provideService(Background.LanGroupAiBackground, background));
@@ -3124,4 +3137,140 @@ it.live("works in the project folder of a repository with no commit yet", () =>
       startFromOrigin: false,
     });
   }).pipe(Effect.scoped, Effect.provide(Layer.merge(NodeServices.layer, PlatformCrypto.layer))),
+);
+
+it.effect("passes a question to a member's AI and posts its answer as that AI's reply, once", () =>
+  run(({ world }) =>
+    Effect.gen(function* () {
+      const ai = yield* buildAi;
+      world.modelAnswer = JSON.stringify({
+        reply: "好的，我去问李四的 AI，答复会发在这里。",
+        askAi: { memberId: LISI, question: "导出接口现在支持分页吗？" },
+        draft: { title: "不该有的草稿", tasks: [{ ref: "t1", title: "x" }] },
+      });
+      const asked = message(
+        { type: "member", memberId: LISI },
+        "@群AI 帮我问问我的 AI：导出支持分页吗",
+        [{ type: "group-ai" }],
+      );
+      yield* ai.chat.onHumanMessage(GROUP, asked);
+      yield* ai.drain;
+      const offered = world.published.flatMap(({ event, to }) =>
+        event.type === "ai.question" ? [{ question: event.question, to }] : [],
+      );
+      assert.strictEqual(offered.length, 1);
+      const question = offered[0]!.question;
+      assert.strictEqual(offered[0]!.to, LISI);
+      assert.deepStrictEqual(
+        { id: question.id, to: question.to, askedBy: question.askedBy, text: question.question },
+        {
+          id: asked.id,
+          to: LISI,
+          askedBy: { memberId: LISI, name: "李四" },
+          text: "导出接口现在支持分页吗？",
+        },
+      );
+      // Only the acknowledgement: a question passed on brings no draft along.
+      assert.deepStrictEqual(
+        world.posted.map((entry) => [entry.author.type, entry.text, entry.replyTo, entry.card]),
+        [["group-ai", "好的，我去问李四的 AI，答复会发在这里。", asked.id, null]],
+      );
+      assert.strictEqual(world.drafts.length, 0);
+
+      // A machine that was away gets it again until it is answered.
+      world.published.length = 0;
+      yield* ai.jobs.resendPending(GROUP, LISI);
+      yield* ai.jobs.resendPending(GROUP, XIAOWANG);
+      assert.deepStrictEqual(world.published, [
+        { event: { type: "ai.question", question }, to: LISI },
+      ]);
+
+      // 李四's machine: their own question starts a thread in their project and answers from it.
+      yield* ai.personal.update({ enabled: true, projectId: PROJECT, autoAcceptFrom: [] });
+      yield* ai.jobs.receive(GROUP, { type: "ai.question", question });
+      yield* ai.jobs.receive(GROUP, { type: "ai.question", question });
+      yield* ai.drain;
+      assert.strictEqual(world.launches.length, 1);
+      const launch = world.launches[0]!;
+      assert.deepStrictEqual(launch.workspaceStrategy, { type: "root" });
+      assert.include(launch.initialMessage?.text ?? "", "导出接口现在支持分页吗？");
+      const threadId = [...world.threadsByCommand.values()][0]!;
+      const run = world.runs.get(threadId)![0]!;
+      run.status = "completed";
+      world.replies.set(run.id, "支持，用 page 和 pageSize 两个参数。");
+      yield* ai.onDomainEvent(event("run.updated", threadId));
+      yield* ai.drain;
+      const answers = world.sent.filter((command) => command.type === "ai.answer");
+      assert.deepStrictEqual(answers, [
+        { type: "ai.answer", questionId: asked.id, text: "支持，用 page 和 pageSize 两个参数。" },
+      ]);
+
+      // The host posts it as 李四's AI, replying to the question, and only once.
+      const answer = answers[0]!;
+      if (answer.type !== "ai.answer") return;
+      const stranger = yield* ai.jobs
+        .handleCommand({ groupId: GROUP, memberId: XIAOWANG }, answer)
+        .pipe(Effect.flip);
+      assert.strictEqual(stranger.code, "forbidden");
+      yield* ai.jobs.handleCommand({ groupId: GROUP, memberId: LISI }, answer);
+      yield* ai.jobs.handleCommand({ groupId: GROUP, memberId: LISI }, answer);
+      const replies = world.posted.filter((entry) => entry.author.type === "member-ai");
+      assert.deepStrictEqual(
+        replies.map((entry) => [entry.author, entry.text, entry.replyTo]),
+        [[{ type: "member-ai", memberId: LISI }, "支持，用 page 和 pageSize 两个参数。", asked.id]],
+      );
+
+      // Once answered, it is not sent again.
+      world.published.length = 0;
+      yield* ai.jobs.resendPending(GROUP, LISI);
+      assert.strictEqual(world.published.length, 0);
+    }),
+  ),
+);
+
+it.effect("a member's AI answers someone its owner does not trust with how to allow it", () =>
+  run(({ world }) =>
+    Effect.gen(function* () {
+      const ai = yield* buildAi;
+      yield* ai.personal.update({ enabled: true, projectId: PROJECT, autoAcceptFrom: [] });
+      const question = {
+        id: "msg-ask" as LanGroupMessageId,
+        groupId: GROUP,
+        groupName: world.group.name,
+        to: LISI,
+        askedBy: { memberId: XIAOWANG, name: "小王" },
+        question: "你在做什么？",
+        askedAt: AT,
+      };
+      yield* ai.jobs.receive(GROUP, { type: "ai.question", question });
+      yield* ai.drain;
+      assert.strictEqual(world.launches.length, 0);
+      const answer = world.sent.find((command) => command.type === "ai.answer");
+      assert.include(answer?.type === "ai.answer" ? answer.text : "", "小王");
+    }),
+  ),
+);
+
+it.effect("the group AI does not ask the AI of a member in a browser, who has none", () =>
+  run(({ world }) =>
+    Effect.gen(function* () {
+      const ai = yield* buildAi;
+      world.members = world.members.map((entry) =>
+        entry.id === XIAOWANG ? { ...entry, client: "browser" } : entry,
+      );
+      world.modelAnswer = JSON.stringify({
+        reply: "我去问。",
+        askAi: { memberId: XIAOWANG, question: "进度？" },
+      });
+      yield* ai.chat.onHumanMessage(
+        GROUP,
+        message({ type: "member", memberId: OWNER }, "@群AI 问问小王的 AI 进度", [
+          { type: "group-ai" },
+        ]),
+      );
+      yield* ai.drain;
+      assert.isFalse(world.published.some(({ event }) => event.type === "ai.question"));
+      assert.include(world.posted[0]?.text ?? "", "小王");
+    }),
+  ),
 );

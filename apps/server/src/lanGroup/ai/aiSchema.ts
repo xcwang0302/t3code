@@ -114,6 +114,34 @@ export const ensureLanGroupAiSchema = Effect.gen(function* () {
       PRIMARY KEY (group_id, proposal_id)
     )
   `;
+  // Host: questions the group AI passed to a member's own AI, each answered once in the chat.
+  yield* sql`
+    CREATE TABLE IF NOT EXISTS lan_group_member_questions (
+      group_id TEXT NOT NULL,
+      question_id TEXT NOT NULL,
+      member_id TEXT NOT NULL,
+      question TEXT NOT NULL,
+      answered INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      PRIMARY KEY (group_id, question_id)
+    )
+  `;
+  // The asked member's machine: each question, recorded before its AI answers it. `delivered` is
+  // 0 until the host has the answer.
+  yield* sql`
+    CREATE TABLE IF NOT EXISTS lan_group_ai_questions (
+      group_id TEXT NOT NULL,
+      question_id TEXT NOT NULL,
+      question TEXT NOT NULL,
+      status TEXT NOT NULL,
+      thread_id TEXT,
+      answer TEXT,
+      delivered INTEGER NOT NULL DEFAULT 0,
+      received_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (group_id, question_id)
+    )
+  `;
   // Host: the group AI's board-change cards, one per answer that changes the board.
   yield* sql`
     CREATE TABLE IF NOT EXISTS lan_group_ai_actions (

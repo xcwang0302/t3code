@@ -2,6 +2,7 @@ import {
   LAN_GROUP_INLINE_IMAGE_TYPES,
   type LanGroupActor,
   LanGroupAiOperation,
+  type LanGroupAiQuestion,
   type LanGroupAssignee,
   type LanGroupAttachment,
   type LanGroupBoardIndex,
@@ -33,6 +34,8 @@ export const clip = (text: string, max: number) =>
 
 const SUMMARY_MAX = 1_500;
 const REPLY_MAX = 4_000;
+/** A question passed to a member's AI; also fits one chat message. */
+const ASK_MAX = 4_000;
 const DRAFT_TASKS_MAX = 10;
 const SUB_REQUIREMENTS_MAX = 6;
 const OPERATIONS_MAX = 20;
@@ -149,6 +152,20 @@ export function jobPrompt(job: LanGroupJob): string {
   ].join("\n");
 }
 
+/** The first message of the thread where a member's AI answers a question from the group. */
+export function questionPrompt(question: LanGroupAiQuestion): string {
+  return [
+    `${question.askedBy.name} asked the group AI of the LAN group "${question.groupName}" to put this question to you:`,
+    "",
+    "<question>",
+    question.question,
+    "</question>",
+    "",
+    "Answer it from this project: read the code, history or anything here that helps. Only look; do not change files, commit, push or open pull requests.",
+    "End your turn with the answer itself, a few short paragraphs at most, in the language of the question. It is posted to the group chat as your reply. When you cannot tell, say so and what would help.",
+  ].join("\n");
+}
+
 const sameTask = (a: LanGroupJob["task"], b: LanGroupJob["task"]) =>
   a.title === b.title &&
   a.details === b.details &&
@@ -189,7 +206,7 @@ export function nextRoundPrompt(job: LanGroupJob, before: LanGroupJob["task"]): 
 }
 
 /** A run that ended without finishing its work: stopped, failed, cancelled or rolled back. */
-const RUN_ENDED_UNFINISHED: ReadonlySet<OrchestrationV2Run["status"]> = new Set([
+export const RUN_ENDED_UNFINISHED: ReadonlySet<OrchestrationV2Run["status"]> = new Set([
   "interrupted",
   "failed",
   "cancelled",
@@ -633,7 +650,7 @@ export function chatPrompt(input: {
     ),
     "",
     "Answer with one JSON object and nothing else:",
-    '{"reply": "<your chat reply, a few sentences, in the language of the request>", "draft": null, "operations": [], "orderQuestion": null}',
+    '{"reply": "<your chat reply, a few sentences, in the language of the request>", "draft": null, "operations": [], "orderQuestion": null, "askAi": null}',
     "",
     'A <person> is "member:<id>" for a person, "member-ai:<id>" for the own AI of a member who has one, or "group-ai" for you. In operations write it as JSON: {"type": "member", "memberId": "<id>"}, {"type": "member-ai", "memberId": "<id>"} or {"type": "group-ai"}.',
     "",
@@ -649,6 +666,8 @@ export function chatPrompt(input: {
     `- At most ${DRAFT_TASKS_MAX} tasks. A task's details and acceptance criteria say only what the request and discussion ask for.`,
     "- The requester or the group owner confirms the draft before anything starts.",
     '- When the request changes one of the pending drafts below ("第 1 项给东风", "把验收改成海燕"), answer with the whole updated draft and "revises" set to its id; numbers count its tasks from 1.',
+    "",
+    `Asking a member's own AI: when the request asks you to put a question to a member's own AI ("帮我问问我的 AI", "问一下海燕的 AI", "ask Bob's AI"), set "askAi": {"memberId": "<id of the member whose AI is asked>", "question": "<the question, complete enough to understand without this chat, in the language of the request>"}. "My AI" is ${sender}'s own (member id ${senderId}). Any member may be asked; whether their AI is on is checked after you. When it is unclear whose AI, or what to ask, leave askAi null and ask ${sender} in the reply. Asking a person (not their AI) is a plain message: leave askAi null. With askAi, keep draft null and operations empty; the reply says you passed the question on and that the answer will be posted here.`,
     "",
     "Operations change what is already on the board, as the JSON commands below, using the ids the board shows. Leave operations empty unless the request asks to change the board.",
     ...OPERATION_SHAPES.map((shape) => `- ${shape}`),
@@ -759,6 +778,8 @@ export interface ChatDraft {
 export interface ChatAnswer {
   /** Empty when the model said nothing usable. */
   readonly reply: string;
+  /** A question to pass to a member's own AI, for the member with this id. */
+  readonly askAi: { readonly memberId: string; readonly question: string } | null;
   readonly draft: ChatDraft | null;
   readonly operations: ReadonlyArray<LanGroupAiOperation>;
   readonly orderQuestion: {
@@ -801,15 +822,29 @@ export function parseChatAnswer(
     }
   }
   if (!isRecord(parsed)) {
-    return { reply: clip(trimmed, REPLY_MAX), draft: null, operations: [], orderQuestion: null };
+    return {
+      reply: clip(trimmed, REPLY_MAX),
+      askAi: null,
+      draft: null,
+      operations: [],
+      orderQuestion: null,
+    };
   }
-  const draft = isRecord(parsed.draft) ? normalizeDraft(parsed.draft, members) : null;
+  const ask = isRecord(parsed.askAi) ? parsed.askAi : null;
+  const askAi =
+    ask !== null && text(ask.memberId) !== "" && text(ask.question) !== ""
+      ? { memberId: text(ask.memberId), question: clip(text(ask.question), ASK_MAX) }
+      : null;
+  // A question passed on does nothing else: no draft and no board change ride along with it.
+  const draft =
+    askAi === null && isRecord(parsed.draft) ? normalizeDraft(parsed.draft, members) : null;
   const reply = text(parsed.reply);
   const question = isRecord(parsed.orderQuestion) ? parsed.orderQuestion : null;
   const displayOrder = operationsOf(question?.displayOrder);
   const waitsOn = operationsOf(question?.waitsOn);
   const orderQuestion =
     draft === null &&
+    askAi === null &&
     Array.isArray(question?.displayOrder) &&
     Array.isArray(question.waitsOn) &&
     displayOrder.length > 0 &&
@@ -822,9 +857,12 @@ export function parseChatAnswer(
       : null;
   return {
     reply: clip(reply === "" ? (draft?.title ?? "") : reply, REPLY_MAX),
+    askAi,
     draft,
     operations:
-      draft === null && parsed.orderQuestion == null ? operationsOf(parsed.operations) : [],
+      draft === null && askAi === null && parsed.orderQuestion == null
+        ? operationsOf(parsed.operations)
+        : [],
     orderQuestion,
   };
 }

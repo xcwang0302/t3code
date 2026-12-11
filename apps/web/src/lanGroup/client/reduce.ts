@@ -115,6 +115,7 @@ export function applyLanGroupStreamItem(
     case "job.withdrawn":
     case "job.answered":
     case "job.message":
+    case "ai.question":
     case "resync.required":
       // Jobs are for the machine running the AI; a resync is the client's to handle.
       return { ...state, snapshot: next };

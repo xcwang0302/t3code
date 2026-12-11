@@ -214,6 +214,7 @@ it("reads the model's JSON answer: board operations only, and the order question
   assert.strictEqual(fenced.draft?.tasks[0]?.title, "改代码");
   assert.deepStrictEqual(parseChatAnswer("Just text.", members), {
     reply: "Just text.",
+    askAi: null,
     draft: null,
     operations: [],
     orderQuestion: null,
