@@ -11,6 +11,8 @@ import {
   type LanGroupId,
   type LanGroupJob,
   type LanGroupMemberId,
+  type LanGroupMessageId,
+  type LanGroupSummary,
   type LanGroupSnapshot,
   type LanGroupTaskChangeId,
   type LanGroupTaskId,
@@ -73,11 +75,22 @@ interface VerdictParams {
   readonly reason?: string;
 }
 
+interface SendParams {
+  readonly group?: string;
+  readonly text: string;
+}
+
 const run = (
   threadId: ThreadId,
-  options: { readonly failFirst?: boolean; readonly job?: LanGroupJob } = {},
+  options: {
+    readonly failFirst?: boolean;
+    readonly job?: LanGroupJob;
+    readonly groups?: ReadonlyArray<Pick<LanGroupSummary, "groupId" | "name">>;
+    readonly linked?: boolean;
+  } = {},
 ) => {
   const sent: Array<LanGroupCommand> = [];
+  const sentTo: Array<LanGroupId> = [];
   let failNext = options.failFirst === true;
   const snapshot = {
     members: [
@@ -99,17 +112,31 @@ const run = (
       issuedAt: 0,
     }),
     Layer.mock(ThreadManagement.ThreadManagementService)({
-      getThreadShell: () => Effect.succeed(liveThreadShell(threadId)),
+      getThreadShell: () =>
+        Effect.succeed({
+          ...liveThreadShell(threadId),
+          ...(options.linked === true
+            ? {
+                linkOrigin: { sessionId: "peer-session", label: "Laptop", access: "auto" as const },
+              }
+            : {}),
+        }),
     }),
     Layer.mock(LanGroupJobThreads)({
       runningJob: (id) => Effect.succeed(id === JOB_THREAD ? (options.job ?? JOB) : null),
     }),
     Layer.mock(LanGroupClient)({
       subscribe: () => Stream.make({ type: "snapshot" as const, snapshot }),
+      list: () =>
+        Stream.make({
+          groups: (options.groups ?? []) as ReadonlyArray<LanGroupSummary>,
+          pendingAiRequests: 0,
+        }),
     }),
     Layer.mock(LanGroupUplink)({
-      send: (_groupId, command) => {
+      send: (groupId, command) => {
         sent.push(command);
+        sentTo.push(groupId);
         if (failNext) {
           failNext = false;
           return Effect.fail(new LanGroupError({ message: "unreachable", code: "unreachable" }));
@@ -117,7 +144,9 @@ const run = (
         return Effect.succeed(
           command.type === "task-change.propose"
             ? { proposalId: "proposal-1" as LanGroupTaskChangeId }
-            : { taskIds: ["task-new" as LanGroupTaskId] },
+            : command.type === "message.send"
+              ? { messageId: "message-1" as LanGroupMessageId }
+              : { taskIds: ["task-new" as LanGroupTaskId] },
         );
       },
     }),
@@ -127,11 +156,12 @@ const run = (
     Layer.provideMerge(layerDependencies),
   );
   const call = (
-    params: DelegateParams | ProposeParams | VerdictParams,
+    params: DelegateParams | ProposeParams | VerdictParams | SendParams,
     tool:
       | "lan_group_delegate"
       | "lan_group_propose_task_change"
-      | "lan_group_review_verdict" = "lan_group_delegate",
+      | "lan_group_review_verdict"
+      | "lan_group_send_message" = "lan_group_delegate",
   ) =>
     Effect.gen(function* () {
       const toolkit = yield* LanGroupToolkit;
@@ -141,7 +171,7 @@ const run = (
         Effect.map((parts): unknown => parts.at(-1)?.result),
       );
     }).pipe(Effect.provide(layer), Effect.orDie);
-  return { sent, call };
+  return { sent, sentTo, call };
 };
 
 it.effect("refuses to hand out work from a thread that is not working on a group task", () => {
@@ -285,5 +315,60 @@ it.effect("gives a review's verdict only from a thread reviewing, with a reason 
       { type: "job.review", jobId: JOB.id, verdict: "return", reason: "金额丢了小数" },
       { type: "job.review", jobId: JOB.id, verdict: "pass", reason: "" },
     ]);
+  }),
+);
+
+it.effect("posts a thread's conclusion as its owner's AI to the group it names or works in", () =>
+  Effect.gen(function* () {
+    const groups = [
+      { groupId: GROUP, name: "导出改造小组" },
+      { groupId: "group-design" as LanGroupId, name: "设计组" },
+    ];
+    const send = (
+      threadId: ThreadId,
+      params: SendParams,
+      options: { readonly job?: LanGroupJob; readonly linked?: boolean } = {},
+    ) => {
+      const session = run(threadId, { groups, ...options });
+      return session
+        .call(params, "lan_group_send_message")
+        .pipe(Effect.map((result) => ({ result, sent: session.sent, sentTo: session.sentTo })));
+    };
+    const elsewhere = ThreadId.make("thread:someone-else");
+
+    // Two groups and none named: nothing goes out, and the groups are listed.
+    const unnamed = yield* send(elsewhere, { text: "结论：先改导出" });
+    expect(unnamed.result).toMatchObject({ code: "invalid_request" });
+    expect(JSON.stringify(unnamed.result)).toContain("设计组");
+    expect(unnamed.sent).toEqual([]);
+
+    const named = yield* send(elsewhere, { group: "设计组", text: "结论：先改导出" });
+    expect(named.result).toEqual({ messageId: "message-1" });
+    expect(named.sentTo).toEqual(["group-design"]);
+    expect(named.sent).toEqual([
+      {
+        type: "message.send",
+        text: "结论：先改导出",
+        mentions: [],
+        replyTo: null,
+        fromMyAi: true,
+      },
+    ]);
+
+    // A member AI's task thread posts to its own group, and to no other.
+    const mine: LanGroupJob = { ...JOB, ai: { type: "member-ai", memberId: LISI } };
+    expect((yield* send(JOB_THREAD, { text: "已完成" }, { job: mine })).sentTo).toEqual([GROUP]);
+    const across = yield* send(JOB_THREAD, { group: "设计组", text: "x" }, { job: mine });
+    expect(across.result).toMatchObject({ code: "invalid_request" });
+    expect(across.sent).toEqual([]);
+    // The group AI's task thread would post as the owner's AI, so it does not post at all.
+    expect((yield* send(JOB_THREAD, { text: "x" })).sent).toEqual([]);
+    // Work started through a link below full access may not speak for this machine.
+    const linked = yield* send(elsewhere, { group: "设计组", text: "x" }, { linked: true });
+    expect(linked.result).toMatchObject({ code: "capability_denied" });
+    expect(linked.sent).toEqual([]);
+    expect((yield* send(elsewhere, { group: "没有的群", text: "x" })).result).toMatchObject({
+      code: "invalid_request",
+    });
   }),
 );

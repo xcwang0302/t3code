@@ -525,6 +525,23 @@ it.live("a desktop member joins over the pinned TLS port and messages flow both 
         role: "member",
         connection: "connected",
       });
+
+      // A conclusion one of the member's threads posts shows as the member's AI.
+      yield* send(member, groupId, {
+        type: "message.send",
+        text: "Conclusion: ship the export first",
+        mentions: [],
+        replyTo: null,
+        fromMyAi: true,
+      });
+      const conclusion = yield* waitFor(
+        hostItems,
+        "the member AI's conclusion on the host",
+        messageWith("Conclusion: ship the export first"),
+      );
+      const memberId = LanGroupMemberId.make((yield* memberCredential(member, groupId)).member_id);
+      assert(conclusion.type === "event" && conclusion.envelope.event.type === "message.upserted");
+      expect(conclusion.envelope.event.message.author).toEqual({ type: "member-ai", memberId });
     }),
   ),
 );
@@ -849,6 +866,21 @@ it.live("a browser join sets a strict session cookie, and writes need the group'
         }),
       });
       expect(presence.status).toBe(403);
+      const asAi = yield* raw(`${origin}${LAN_GROUP_HOST_PREFIX}/command`, {
+        method: "POST",
+        headers: { cookie, origin, "content-type": "application/json" },
+        body: toJson({
+          requestId: "b5",
+          command: {
+            type: "message.send",
+            text: "as an AI",
+            mentions: [],
+            replyTo: null,
+            fromMyAi: true,
+          },
+        }),
+      });
+      expect(asAi.status).toBe(400);
     }),
   ),
 );

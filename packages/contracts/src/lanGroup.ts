@@ -741,6 +741,8 @@ export const LanGroupCommand = Schema.Union([
     /** Files uploaded with `attachment.upload` (purpose `message`) by the sender. */
     attachmentIds: Schema.optional(LanGroupAttachmentIds),
     mentionSpans: Schema.optional(Schema.Array(LanGroupMentionSpan)),
+    /** Written by one of the sender's own threads (`lan_group_send_message`): shown as their AI's. */
+    fromMyAi: Schema.optional(Schema.Boolean),
   }),
   Schema.Struct({ type: Schema.Literal("read.mark"), seq: NonNegativeInt }),
   // A pending draft: its requester or the group owner. Confirming again puts nothing new up.

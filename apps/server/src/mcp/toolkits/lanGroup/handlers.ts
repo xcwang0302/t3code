@@ -3,6 +3,7 @@ import {
   type LanGroupAssignee,
   type LanGroupId,
   type LanGroupMember,
+  type LanGroupSummary,
   type LanGroupTaskChange,
 } from "@t3tools/contracts";
 import * as Digest from "effect/crypto/Digest";
@@ -73,6 +74,61 @@ const runningJob = Effect.fn("mcp.lanGroupRunningJob")(function* (refusal: strin
   const job = threadId === undefined ? null : yield* jobThreads.runningJob(threadId);
   if (threadId === undefined || job === null) return yield* refuse(refusal);
   return { job, threadId };
+});
+
+/** A group task's thread: its own group. Others: the group named, else this machine's only one. */
+const resolveGroup = Effect.fn("mcp.lanGroupResolveGroup")(function* (named: string | undefined) {
+  const scope = yield* McpInvocationContext.McpInvocationContext;
+  const threadId = scope.thread?.threadId;
+  const job =
+    threadId === undefined ? null : yield* (yield* LanGroupJobThreads).runningJob(threadId);
+  if (job !== null) {
+    // The group AI runs on the owner's machine, and what it posts would show as the owner's AI.
+    if (job.ai.type === "group-ai") {
+      return yield* refuse("The group AI reports through its task, not as a message.");
+    }
+    if (
+      named !== undefined &&
+      named !== job.groupId &&
+      named.toLowerCase() !== job.groupName.toLowerCase()
+    ) {
+      return yield* refuse(`A group task posts only to its own group, ${job.groupName}.`);
+    }
+    return job.groupId;
+  }
+  const client = yield* LanGroupClient;
+  const listed = yield* client.list().pipe(
+    Stream.runHead,
+    Effect.timeout(MEMBERS_WAIT),
+    Effect.mapError(() => refuse("This machine's LAN groups cannot be read now. Try again later.")),
+  );
+  const groups = Option.match(listed, {
+    onNone: (): ReadonlyArray<LanGroupSummary> => [],
+    onSome: (result) => result.groups,
+  });
+  const names = groups.map((group) => group.name).join(", ");
+  if (named !== undefined) {
+    const wanted = named.toLowerCase();
+    const byId = groups.find((group) => group.groupId === named);
+    const byName = groups.filter((group) => group.name.trim().toLowerCase() === wanted);
+    if (byId === undefined && byName.length > 1) {
+      return yield* refuse(`Several groups are called "${named}". Use the group's id.`);
+    }
+    const found = byId ?? byName[0];
+    if (found === undefined) {
+      return yield* refuse(`This machine is in no group "${named}". Groups: ${names || "none"}.`);
+    }
+    return found.groupId;
+  }
+  const only = groups.length === 1 ? groups[0] : undefined;
+  if (only === undefined) {
+    return yield* refuse(
+      groups.length === 0
+        ? "This machine is in no LAN group."
+        : `Say which group in \`group\`. Groups: ${names}.`,
+    );
+  }
+  return only.groupId;
 });
 
 // How many calls with the same content each thread made that the group took. MCP gives a tool no
@@ -192,5 +248,25 @@ export const layer = McpToolAccess.toLayer(LanGroupToolkit, {
         .pipe(Effect.mapError((error) => refuse(error.message)));
       return {};
     }),
+  ),
+  lan_group_send_message: McpToolAccess.writes(
+    (input) =>
+      Effect.gen(function* () {
+        const groupId = yield* resolveGroup(input.group);
+        const uplink = yield* LanGroupUplink;
+        const result = yield* uplink
+          .send(groupId, {
+            type: "message.send",
+            text: input.text,
+            mentions: [],
+            replyTo: null,
+            fromMyAi: true,
+          })
+          .pipe(Effect.mapError((error) => refuse(error.message)));
+        if (result.messageId === undefined)
+          return yield* refuse("The group did not take the message.");
+        return { messageId: result.messageId };
+      }),
+    { refusal: "post to this machine's LAN groups" },
   ),
 });
