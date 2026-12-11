@@ -45,7 +45,7 @@ import * as ThreadLaunch from "../../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagement from "../../orchestration-v2/ThreadManagementService.ts";
 import { forkParked, ServerActivation } from "../../serverActivation.ts";
 import * as ThreadFolders from "../../threadFolders/ThreadFolderService.ts";
-import type { LanGroupJobEvent } from "../ports/LanGroupAi.ts";
+import type { LanGroupJobWorkEvent } from "../ports/LanGroupAi.ts";
 import { LanGroupBus } from "../ports/LanGroupBus.ts";
 import { LanGroupUplink } from "../ports/LanGroupUplink.ts";
 import { ensureLanGroupAiSchema } from "./aiSchema.ts";
@@ -459,7 +459,7 @@ export const makeExecutor = Effect.gen(function* () {
 
   /** Files a job's new thread under a sidebar folder named after the group, made once. */
   const fileIntoGroupFolder = Effect.fn("LanGroupJobs.fileIntoGroupFolder")(function* (
-    job: LanGroupJob,
+    job: Pick<LanGroupJob, "groupId" | "groupName">,
     threadId: ThreadId,
   ) {
     const folderId = ThreadFolderId.make(`folder:lan-group:${job.groupId}`);
@@ -953,7 +953,7 @@ export const makeExecutor = Effect.gen(function* () {
   const withdraw = (jobId: LanGroupJobId) => lock.withPermit(withdrawNow(jobId));
 
   const receive = Effect.fn("LanGroupJobs.receive")(
-    function* (groupId: LanGroupId, event: LanGroupJobEvent) {
+    function* (groupId: LanGroupId, event: LanGroupJobWorkEvent) {
       switch (event.type) {
         case "job.withdrawn":
           yield* withdraw(event.jobId);
@@ -1289,5 +1289,9 @@ export const makeExecutor = Effect.gen(function* () {
     runningJob,
     resumeWaiting: (groupId: LanGroupId) => resumeWaiting(groupId).pipe(Effect.ignoreCause),
     personalAi: { subscribe, update, decide, answer, offered },
+    // What a question to my AI shares with its jobs.
+    readSettings,
+    fileIntoGroupFolder,
+    newestRunReply,
   };
 });

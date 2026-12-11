@@ -23,20 +23,26 @@ import type * as Stream from "effect/Stream";
 
 export type LanGroupJobCommand = Extract<
   LanGroupCommand,
-  { readonly type: "job.decide" | "job.report" }
+  { readonly type: "job.decide" | "job.report" | "ai.answer" }
 >;
 
 export type LanGroupJobEvent = Extract<
   LanGroupEvent,
-  { readonly type: "job.offered" | "job.withdrawn" | "job.answered" | "job.message" }
+  {
+    readonly type: "job.offered" | "job.withdrawn" | "job.answered" | "job.message" | "ai.question";
+  }
 >;
+
+/** The job events proper, without the questions that travel the same way. */
+export type LanGroupJobWorkEvent = Exclude<LanGroupJobEvent, { readonly type: "ai.question" }>;
 
 /** Events only for the machine running a job's AI; the host and member links pass them on. */
 export const isLanGroupJobEvent = (event: LanGroupEvent): event is LanGroupJobEvent =>
   event.type === "job.offered" ||
   event.type === "job.withdrawn" ||
   event.type === "job.answered" ||
-  event.type === "job.message";
+  event.type === "job.message" ||
+  event.type === "ai.question";
 
 export type LanGroupJobRequestCommand = Extract<
   LanGroupCommand,
@@ -111,7 +117,10 @@ export class LanGroupJobs extends Context.Service<
       groupId: LanGroupId,
       memberId: LanGroupMemberId,
     ) => Effect.Effect<void, LanGroupError>;
-    /** Host: job.decide and job.report from the member whose machine runs the AI. */
+    /**
+     * Host: job.decide and job.report from the member whose machine runs the AI, and ai.answer
+     * from the member whose AI was asked.
+     */
     readonly handleCommand: (
       caller: { readonly groupId: LanGroupId; readonly memberId: LanGroupMemberId },
       command: LanGroupJobCommand,

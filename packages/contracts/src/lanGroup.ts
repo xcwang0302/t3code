@@ -637,6 +637,22 @@ export const LanGroupJobMessage = Schema.Struct({
 });
 export type LanGroupJobMessage = typeof LanGroupJobMessage.Type;
 
+/**
+ * A question a member asked the group AI to put to a member's own AI. Its id is the member's
+ * message that asked; the answer replies to that message.
+ */
+export const LanGroupAiQuestion = Schema.Struct({
+  id: LanGroupMessageId,
+  groupId: LanGroupId,
+  groupName: LanGroupName,
+  /** The member whose own AI is asked. */
+  to: LanGroupMemberId,
+  askedBy: Schema.Struct({ memberId: LanGroupMemberId, name: LanGroupMemberName }),
+  question: TrimmedNonEmptyString.check(Schema.isMaxLength(LAN_GROUP_MESSAGE_MAX_LENGTH)),
+  askedAt: IsoDateTime,
+});
+export type LanGroupAiQuestion = typeof LanGroupAiQuestion.Type;
+
 /** What changes on a task; the fields left out stay as they are. */
 export const LanGroupTaskEdit = Schema.Struct({
   appendAcceptanceCriteria: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
@@ -992,6 +1008,12 @@ export const LanGroupCommand = Schema.Union([
     decision: LanGroupJobDecision,
   }),
   Schema.Struct({ type: Schema.Literal("job.report"), report: LanGroupJobReport }),
+  /** The machine of the member whose AI was asked answers the question, once. */
+  Schema.Struct({
+    type: Schema.Literal("ai.answer"),
+    questionId: LanGroupMessageId,
+    text: TrimmedNonEmptyString.check(Schema.isMaxLength(LAN_GROUP_MESSAGE_MAX_LENGTH)),
+  }),
   /**
    * The AI running a review job passes the work or sends it back (the `lan_group_review_verdict`
    * tool). The host checks the job is that machine's and its round is the review's current one.
@@ -1203,6 +1225,8 @@ export const LanGroupEvent = Schema.Union([
   Schema.Struct({ type: Schema.Literal("job.answered"), answer: LanGroupJobRequestAnswer }),
   /** Only to the machine running the job's AI: someone replied to the task's progress card. */
   Schema.Struct({ type: Schema.Literal("job.message"), message: LanGroupJobMessage }),
+  /** Only to the member whose AI is asked: a question the group AI passes on. */
+  Schema.Struct({ type: Schema.Literal("ai.question"), question: LanGroupAiQuestion }),
   Schema.Struct({ type: Schema.Literal("job-request.upserted"), request: LanGroupJobRequest }),
   Schema.Struct({
     type: Schema.Literal("task-change.upserted"),

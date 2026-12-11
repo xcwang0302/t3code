@@ -76,6 +76,8 @@ const PERMISSIONS: { readonly [Type in LanGroupCommandType]: Rule } = {
   "ai.presence": "a desktop member, about its own AI",
   "job.decide": "the machine running the job's AI",
   "job.report": "the machine running the job's AI",
+  // The question store checks it is the member whose AI was asked.
+  "ai.answer": "a desktop member, about its own AI",
   "job-request.upsert": "the machine running the job's AI",
   "job.delegate": "the machine running the job's AI",
   "task-change.propose": "the machine running the job's AI",
@@ -133,6 +135,7 @@ const KEEPS_READINESS: ReadonlySet<LanGroupCommandType> = new Set<LanGroupComman
   "invite.renew",
   "job-request.upsert",
   "job-request.answer",
+  "ai.answer",
   "message.send",
   "draft.update",
   "ai-action.cancel",
@@ -494,6 +497,7 @@ export const makeDispatcher = Effect.fn("LanGroupHost.makeDispatcher")(function*
         return { result: {} };
       case "job.decide":
       case "job.report":
+      case "ai.answer":
         return { result: yield* jobs.handleCommand({ groupId, memberId }, command) };
       case "attachment.upload": {
         const data = Base64.decode(command.base64);

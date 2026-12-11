@@ -30,6 +30,7 @@ import { LanGroupUplink } from "../ports/LanGroupUplink.ts";
 import type { makeAiActions } from "./actions.ts";
 import { LanGroupAiBackground } from "./background.ts";
 import { feishuLinks, type LarkDoc, LarkDocs } from "./larkDocs.ts";
+import { LanGroupAiQuestions } from "./questions.ts";
 import {
   chatPrompt,
   type ChatDraft,
@@ -104,6 +105,7 @@ export const makeChat = Effect.fn("LanGroupAiChat.make")(function* (
   const config = yield* ServerConfig.ServerConfig;
   const fs = yield* FileSystem.FileSystem;
   const background = yield* LanGroupAiBackground;
+  const questions = yield* LanGroupAiQuestions;
 
   /** The images as attachment files the text generators read, removed when the scope closes. */
   const imageFiles = Effect.fn("LanGroupAiChat.imageFiles")(function* (
@@ -372,7 +374,11 @@ export const makeChat = Effect.fn("LanGroupAiChat.make")(function* (
     const asked = yield* askAbout(group, message, authorId, members).pipe(Effect.result);
     if (asked._tag === "Failure") return yield* sorry(asked.failure);
     if (asked.success === null) return;
-    const { reply: generatedReply, draft, operations, orderQuestion } = asked.success.answer;
+    const { reply: generatedReply, askAi, draft, operations, orderQuestion } = asked.success.answer;
+    // Only someone who @-ed the group AI sends a question on, never a reply to a draft card alone.
+    if (askAi !== null && message.mentions.some((mention) => mention.type === "group-ai")) {
+      return yield* passOn(group, message, authorId, members, askAi, generatedReply);
+    }
     const reply = asked.success.docs.some((doc) => doc.ok)
       ? [generatedReply, "文档由群主的飞书账号读取。"].filter(Boolean).join("\n")
       : generatedReply;
@@ -420,6 +426,41 @@ export const makeChat = Effect.fn("LanGroupAiChat.make")(function* (
     if (created === null && card === null && reply !== "") {
       yield* bus.postMessage(groupId, { author, text: reply, replyTo: message.id });
     }
+  });
+
+  /** Sends a question to a member's own AI; its answer replies to `message` later. */
+  const passOn = Effect.fn("LanGroupAiChat.passOn")(function* (
+    group: LanGroupInfo,
+    message: LanGroupMessage,
+    authorId: LanGroupMemberId,
+    members: ReadonlyArray<LanGroupMember>,
+    askAi: { readonly memberId: string; readonly question: string },
+    reply: string,
+  ) {
+    const author = { type: "group-ai" } as const;
+    const post = (text: string) =>
+      bus.postMessage(group.id, { author, text, replyTo: message.id }).pipe(Effect.asVoid);
+    const to = members.find((member) => member.id === askAi.memberId);
+    const askedBy = members.find((member) => member.id === authorId);
+    if (askedBy === undefined) return;
+    if (to === undefined || to.ai === null) {
+      return yield* post(
+        `${to?.name ?? "That member"} has no AI of their own in this group, so I could not ask it.`,
+      );
+    }
+    const sent = yield* questions
+      .ask(group.id, { message, askedBy, to, question: askAi.question })
+      .pipe(Effect.result);
+    if (sent._tag === "Failure") {
+      yield* Effect.logWarning("LAN group AI could not pass a question on", {
+        cause: sent.failure,
+      });
+      return yield* post(`Sorry, I could not pass the question to ${to.name}'s AI just now.`);
+    }
+    const offline = to.online
+      ? ""
+      : `\n${to.name}'s computer is offline; their AI gets the question when it is back.`;
+    yield* post(`${reply === "" ? `I asked ${to.name}'s AI.` : reply}${offline}`);
   });
 
   const handle = Effect.fn("LanGroupAiChat.handle")(function* (

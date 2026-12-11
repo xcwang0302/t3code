@@ -52,6 +52,9 @@ export function grade(expect: Expect, answer: ChatAnswer): { pass: boolean; why:
   ) {
     why.push(expect.orderQuestion ? "did not ask which order" : "asked which order");
   }
+  if (expect.askAi !== undefined && (answer.askAi?.memberId ?? null) !== expect.askAi) {
+    why.push(`asked ${answer.askAi?.memberId ?? "no AI"}, not ${expect.askAi ?? "no AI"}`);
+  }
   for (const words of expect.replyMentions ?? []) {
     if (!answer.reply.includes(words)) why.push(`reply does not say ${words}`);
   }

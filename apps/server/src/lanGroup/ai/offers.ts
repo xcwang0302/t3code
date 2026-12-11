@@ -32,7 +32,7 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
 
-import type { LanGroupJobCommand, LanGroupJobEvent } from "../ports/LanGroupAi.ts";
+import type { LanGroupJobCommand, LanGroupJobWorkEvent } from "../ports/LanGroupAi.ts";
 import {
   LanGroupBoard,
   type LanGroupBoardCaller,
@@ -83,7 +83,7 @@ const unavailable = (cause: unknown) =>
  * progress card, and turns what the AI's machine reports into the task's progress.
  */
 export const makeOffers = Effect.fn("LanGroupJobs.makeOffers")(function* (executor: {
-  readonly receive: (groupId: LanGroupId, event: LanGroupJobEvent) => Effect.Effect<void>;
+  readonly receive: (groupId: LanGroupId, event: LanGroupJobWorkEvent) => Effect.Effect<void>;
   readonly resumeWaiting: (groupId: LanGroupId) => Effect.Effect<void>;
 }) {
   const sql = yield* SqlClient.SqlClient;
@@ -351,7 +351,7 @@ export const makeOffers = Effect.fn("LanGroupJobs.makeOffers")(function* (execut
 
   const handleCommand = Effect.fn("LanGroupJobs.handleCommand")(function* (
     caller: { readonly groupId: LanGroupId; readonly memberId: LanGroupMemberId },
-    command: LanGroupJobCommand,
+    command: Exclude<LanGroupJobCommand, { readonly type: "ai.answer" }>,
   ) {
     // The AI may answer an offer still being made; once that is done, the offer is recorded.
     yield* lock.withPermit(Effect.void);

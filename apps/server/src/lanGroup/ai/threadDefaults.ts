@@ -33,6 +33,11 @@ export class LanGroupAiThreadDefaults extends Context.Service<
       baseBranch: string | null,
       chosen: ChosenModel | null,
     ) => Effect.Effect<LanGroupJobLaunchDefaults, LanGroupError>;
+    /** A question only reads the project: it runs in the project folder, git or not. */
+    readonly forQuestion: (
+      projectId: ProjectId,
+      chosen: ChosenModel | null,
+    ) => Effect.Effect<LanGroupJobLaunchDefaults, LanGroupError>;
   }
 >()("t3/lanGroup/ai/threadDefaults/LanGroupAiThreadDefaults") {}
 
@@ -50,10 +55,8 @@ export const layer = Layer.effect(
     const providers = yield* ProviderRegistry.ProviderRegistry;
     const git = yield* GitVcsDriver.GitVcsDriver;
 
-    const forProject = Effect.fn("LanGroupAiThreadDefaults.forProject")(function* (
+    const projectOf = Effect.fn("LanGroupAiThreadDefaults.projectOf")(function* (
       projectId: ProjectId,
-      baseBranch: string | null,
-      chosen: ChosenModel | null,
     ) {
       const project = yield* projects
         .getById(projectId)
@@ -64,20 +67,18 @@ export const layer = Layer.effect(
           code: "not-found",
         });
       }
-      // The AI pushes its branch for review and for whoever goes next: a plain folder, or one
-      // with no remote, would fail later with a message nobody can act on.
-      const cwd = project.value.workspaceRoot;
-      const remote = yield* git.resolvePrimaryRemoteName(cwd).pipe(Effect.option);
-      if (Option.isNone(remote)) {
-        return yield* new LanGroupError({
-          message: `The project "${project.value.title}" is not a git repository with a remote to push to, so the AI could not start. Pick a project that is a git repository with a remote, in this group's AI settings or in Settings → Personal AI.`,
-          code: "invalid",
-        });
-      }
+      return project.value;
+    });
+
+    const modelFor = Effect.fn("LanGroupAiThreadDefaults.modelFor")(function* (
+      projectId: ProjectId,
+      project: Effect.Success<ReturnType<typeof projectOf>>,
+      chosen: ChosenModel | null,
+    ) {
       const current = yield* settings.getSettings.pipe(
         Effect.mapError(failed("Could not read settings")),
       );
-      const defaults = resolveProjectSettings(current, projectId, project.value).settings;
+      const defaults = resolveProjectSettings(current, projectId, project).settings;
       const available = yield* providers.getProviders;
       let modelSelection = chosen?.selection ?? null;
       if (chosen !== null) {
@@ -101,6 +102,30 @@ export const layer = Layer.effect(
           code: "invalid",
         });
       }
+      return {
+        modelSelection: withSupportedOptions(modelSelection, available),
+        runtimeMode: defaults.defaultRuntimeMode,
+        interactionMode: "default" as const,
+      };
+    });
+
+    const forProject = Effect.fn("LanGroupAiThreadDefaults.forProject")(function* (
+      projectId: ProjectId,
+      baseBranch: string | null,
+      chosen: ChosenModel | null,
+    ) {
+      const project = yield* projectOf(projectId);
+      // The AI pushes its branch for review and for whoever goes next: a plain folder, or one
+      // with no remote, would fail later with a message nobody can act on.
+      const cwd = project.workspaceRoot;
+      const remote = yield* git.resolvePrimaryRemoteName(cwd).pipe(Effect.option);
+      if (Option.isNone(remote)) {
+        return yield* new LanGroupError({
+          message: `The project "${project.title}" is not a git repository with a remote to push to, so the AI could not start. Pick a project that is a git repository with a remote, in this group's AI settings or in Settings → Personal AI.`,
+          code: "invalid",
+        });
+      }
+      const model = yield* modelFor(projectId, project, chosen);
       // A branch from another member's machine is on the remote; the default branch starts fresh.
       const baseRef =
         baseBranch ??
@@ -124,9 +149,7 @@ export const layer = Layer.effect(
             Effect.orElseSucceed(() => false),
           ));
       return {
-        modelSelection: withSupportedOptions(modelSelection, available),
-        runtimeMode: defaults.defaultRuntimeMode,
-        interactionMode: "default",
+        ...model,
         workspaceStrategy: unborn
           ? { type: "root" }
           : baseRef === null
@@ -135,6 +158,14 @@ export const layer = Layer.effect(
       } satisfies LanGroupJobLaunchDefaults;
     });
 
-    return LanGroupAiThreadDefaults.of({ forProject });
+    const forQuestion = Effect.fn("LanGroupAiThreadDefaults.forQuestion")(function* (
+      projectId: ProjectId,
+      chosen: ChosenModel | null,
+    ) {
+      const model = yield* modelFor(projectId, yield* projectOf(projectId), chosen);
+      return { ...model, workspaceStrategy: { type: "root" } } satisfies LanGroupJobLaunchDefaults;
+    });
+
+    return LanGroupAiThreadDefaults.of({ forProject, forQuestion });
   }),
 );
