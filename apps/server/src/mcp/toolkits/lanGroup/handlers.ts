@@ -13,6 +13,7 @@ import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
 
 import { LanGroupJobThreads } from "../../../lanGroup/ai/jobThreads.ts";
+import { actorName } from "../../../lanGroup/ai/logic.ts";
 import { LanGroupClient } from "../../../lanGroup/ports/LanGroupClient.ts";
 import { LanGroupUplink } from "../../../lanGroup/ports/LanGroupUplink.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
@@ -22,19 +23,62 @@ import { LanGroupToolkit } from "./tools.ts";
 const refuse = (message: string) =>
   new OrchestratorMcpFailure({ code: "invalid_request", message });
 
-const MEMBERS_WAIT = Duration.seconds(10);
+const GROUP_WAIT = Duration.seconds(10);
+const unreachable = () => refuse("The group cannot be reached now. Try again later.");
 
-/** The group's members as this machine sees the group now. */
-const membersOf = Effect.fn("mcp.lanGroupMembers")(function* (groupId: LanGroupId) {
+/** The group as this machine sees it now. */
+const snapshotOf = Effect.fn("mcp.lanGroupSnapshot")(function* (groupId: LanGroupId) {
   const client = yield* LanGroupClient;
   const head = yield* client.subscribe({ groupId }).pipe(
     Stream.filter((item) => item.type === "snapshot"),
-    Stream.map((item) => item.snapshot.members),
+    Stream.map((item) => item.snapshot),
     Stream.runHead,
-    Effect.timeout(MEMBERS_WAIT),
-    Effect.mapError(() => refuse("The group cannot be reached now. Try again later.")),
+    Effect.timeout(GROUP_WAIT),
+    Effect.mapError(unreachable),
   );
-  return Option.getOrElse(head, (): ReadonlyArray<LanGroupMember> => []);
+  return Option.getOrNull(head);
+});
+
+/** The group's members as this machine sees the group now. */
+const membersOf = Effect.fn("mcp.lanGroupMembers")(function* (groupId: LanGroupId) {
+  const snapshot = yield* snapshotOf(groupId);
+  return snapshot?.members ?? ([] as ReadonlyArray<LanGroupMember>);
+});
+
+/** The group a reader means: named, else the group of the task this thread runs, else the only one. */
+const groupToRead = Effect.fn("mcp.lanGroupToRead")(function* (wanted: string | undefined) {
+  const client = yield* LanGroupClient;
+  const listed = yield* client
+    .list()
+    .pipe(Stream.runHead, Effect.timeout(GROUP_WAIT), Effect.mapError(unreachable));
+  const groups = Option.isSome(listed) ? listed.value.groups : [];
+  if (wanted !== undefined) {
+    const name = wanted.toLowerCase();
+    const byId = groups.find((group) => group.groupId === wanted);
+    const byName = groups.filter((group) => group.name.trim().toLowerCase() === name);
+    if (byId === undefined && byName.length > 1) {
+      return yield* refuse(`Several groups are called "${wanted}". Use the group's id.`);
+    }
+    const found = byId ?? byName[0];
+    if (found !== undefined) return found.groupId;
+    return yield* refuse(
+      groups.length === 0
+        ? "This machine is in no LAN group."
+        : `No group "${wanted}". Groups: ${groups.map((group) => `${group.name} (id: ${group.groupId})`).join(", ")}.`,
+    );
+  }
+  const scope = yield* McpInvocationContext.McpInvocationContext;
+  const threadId = scope.thread?.threadId;
+  const job =
+    threadId === undefined ? null : yield* (yield* LanGroupJobThreads).runningJob(threadId);
+  if (job !== null) return job.groupId;
+  const only = groups[0];
+  if (only !== undefined && groups.length === 1) return only.groupId;
+  return yield* refuse(
+    groups.length === 0
+      ? "This machine is in no LAN group."
+      : `Say which group in \`group\`: ${groups.map((group) => `${group.name} (id: ${group.groupId})`).join(", ")}.`,
+  );
 });
 
 type Target =
@@ -191,6 +235,26 @@ export const layer = McpToolAccess.toLayer(LanGroupToolkit, {
         })
         .pipe(Effect.mapError((error) => refuse(error.message)));
       return {};
+    }),
+  ),
+  lan_group_read_messages: McpToolAccess.readsAsCaller((input) =>
+    Effect.gen(function* () {
+      const groupId = yield* groupToRead(input.group);
+      const snapshot = yield* snapshotOf(groupId);
+      if (snapshot === null) return yield* unreachable();
+      const messages = snapshot.messages.slice(-(input.limit ?? 50)).map((message) => {
+        const files = (message.attachments ?? []).map((attachment) => attachment.name);
+        return {
+          id: message.id,
+          seq: message.seq,
+          author: actorName(message.author, snapshot.members),
+          text: message.text,
+          ...(files.length === 0 ? {} : { files }),
+          ...(message.replyTo === null ? {} : { replyTo: message.replyTo }),
+          createdAt: message.createdAt,
+        };
+      });
+      return { group: { id: snapshot.group.id, name: snapshot.group.name }, messages };
     }),
   ),
 });

@@ -331,7 +331,7 @@ export const sameReport = (a: JobProgressReport | null, b: JobProgressReport) =>
   a.branch === b.branch &&
   a.summary === b.summary;
 
-function actorName(actor: LanGroupActor, members: ReadonlyArray<LanGroupMember>): string {
+export function actorName(actor: LanGroupActor, members: ReadonlyArray<LanGroupMember>): string {
   const nameOf = (memberId: LanGroupMemberId) =>
     members.find((member) => member.id === memberId)?.name ?? "A former member";
   switch (actor.type) {
