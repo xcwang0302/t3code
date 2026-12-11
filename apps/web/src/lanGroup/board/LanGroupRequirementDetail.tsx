@@ -340,6 +340,14 @@ export function LanGroupRequirementDetail({
                           void send({ type: "task.reorder", taskId: row.task.id, afterId })
                       : null
                   }
+                  archive={
+                    !archived &&
+                    row.kind === "task" &&
+                    row.task.column === "done" &&
+                    canEditTask(row.task, me, ownerId, byId)
+                      ? () => void send({ type: "task.delete", taskId: row.task.id })
+                      : null
+                  }
                   saving={saving}
                 />
               ))}
@@ -415,6 +423,7 @@ function PlanRowView({
   cells,
   onOpen,
   move,
+  archive,
   saving,
 }: {
   readonly row: PlanRow;
@@ -426,6 +435,7 @@ function PlanRowView({
   };
   readonly onOpen: () => void;
   readonly move: ((afterId: LanGroupTaskId | null) => void) | null;
+  readonly archive: (() => void) | null;
   readonly saving: boolean;
 }) {
   const gt = useGT();
@@ -469,6 +479,18 @@ function PlanRowView({
             onClick={() => move(row.downAfter ?? null)}
           >
             <ArrowDownIcon />
+          </Button>
+        ) : null}
+        {archive !== null && row.kind === "task" ? (
+          <Button
+            size="icon-xs"
+            variant="ghost"
+            disabled={saving}
+            aria-label={gt("Archive “{title}”", { title: row.task.title })}
+            title={gt("Archive", { $context: "takes a done task off the group board, restorable" })}
+            onClick={archive}
+          >
+            <ArchiveIcon />
           </Button>
         ) : null}
       </span>
