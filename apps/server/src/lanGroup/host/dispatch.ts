@@ -340,7 +340,7 @@ export const makeDispatcher = Effect.fn("LanGroupHost.makeDispatcher")(function*
             mentioned.has(mentionKey(span.mention)),
         );
         const message = yield* store.bus.postMessage(groupId, {
-          author: { type: "member", memberId },
+          author: { type: command.fromMyAi === true ? "member-ai" : "member", memberId },
           text: command.text,
           mentions,
           replyTo: command.replyTo,
