@@ -9,31 +9,87 @@ import type {
   LanGroupDraftTask,
   LanGroupMember,
   LanGroupMemberId,
+  LanGroupMessage,
   LanGroupMessageCard,
+  LanGroupMessageId,
+  LanGroupRequirement,
   LanGroupRequirementId,
   LanGroupSnapshot,
   LanGroupTask,
   LanGroupTaskId,
   LanGroupTaskReview,
 } from "@t3tools/contracts";
+import { lanGroupReviewUnit, lanGroupTaskArchived } from "@t3tools/contracts";
 
-/** The steps a progress card shows, in order. */
-export const PROGRESS_STEPS = ["started", "pr-opened", "awaiting-review"] as const;
-export type ProgressStep = (typeof PROGRESS_STEPS)[number];
+import type { TaskById } from "../board/lanGroupBoard.logic";
+
+interface ProgressSummary {
+  readonly requirement: LanGroupRequirement;
+  readonly messages: LanGroupMessage[];
+}
+
+function progressRequirement(message: LanGroupMessage, byId: TaskById) {
+  if (
+    message.card?.type !== "task-progress" ||
+    (message.author.type !== "group-ai" && message.author.type !== "member-ai") ||
+    message.text !== "" ||
+    message.mentions.length > 0 ||
+    message.replyTo !== null ||
+    message.attachments?.length
+  )
+    return null;
+  const task = byId.tasks.get(message.card.taskId);
+  if (!task?.requirementId || lanGroupTaskArchived(task, byId)) return null;
+  const card = progressCardView(task);
+  if (
+    card.status === "failed" ||
+    card.status === "declined" ||
+    card.status === "waiting-approval" ||
+    card.status === "returned" ||
+    card.checks === "failing" ||
+    (task.column === "review" && lanGroupReviewUnit(task, byId).type === "task")
+  )
+    return null;
+  const requirement = byId.requirements.get(task.requirementId);
+  return requirement?.parentId
+    ? (byId.requirements.get(requirement.parentId) ?? null)
+    : (requirement ?? null);
+}
+
+/** Keep each summary at its newest update. A notification restores its exact card in place. */
+export function chatRows(
+  messages: ReadonlyArray<LanGroupMessage>,
+  byId: TaskById,
+  focusId: LanGroupMessageId | null,
+) {
+  const summaries = new Map<LanGroupRequirementId, ProgressSummary>();
+  const rows = messages.map((message) => {
+    const requirement = message.id === focusId ? null : progressRequirement(message, byId);
+    if (!requirement) return { message, summary: null };
+    let summary = summaries.get(requirement.id);
+    if (!summary) {
+      summary = { requirement, messages: [] };
+      summaries.set(requirement.id, summary);
+    }
+    summary.messages.push(message);
+    return { message, summary };
+  });
+  return rows.filter(({ message, summary }) => !summary || summary.messages.at(-1) === message);
+}
 
 export type ProgressCardStatus =
   | "waiting"
   | "waiting-approval"
   | "returned"
-  | ProgressStep
+  | "started"
+  | "pr-opened"
+  | "awaiting-review"
   | "declined"
   | "failed"
   | "done";
 
 export interface ProgressCardView {
   readonly status: ProgressCardStatus;
-  /** Steps reached, 0 to 3; a done task has them all. */
-  readonly stepsReached: number;
   readonly round: number;
   /** Why the reviewer sent the task back, on a later round. */
   readonly returnReason: string | null;
@@ -55,18 +111,15 @@ export function progressCardView(task: LanGroupTask): ProgressCardView {
           ? "waiting"
           : "returned"
         : progress.stage;
-  const stepsReached =
-    status === "done" ? PROGRESS_STEPS.length : PROGRESS_STEPS.indexOf(status as ProgressStep) + 1;
   // The pull request of an earlier round is the one the next round updates.
   const pr = task.progress?.prUrl == null ? null : task.progress;
   return {
     status,
-    stepsReached,
     round: task.round,
     returnReason,
     prUrl: pr?.prUrl ?? null,
     prTitle: pr?.prTitle ?? null,
-    checks: pr?.checks ?? "none",
+    checks: progress?.checks ?? pr?.checks ?? "none",
     summary: progress?.summary ?? null,
   };
 }
@@ -215,18 +268,17 @@ export const withDraftReviewer = (
   tasks: draft.tasks,
 });
 
-/** A confirmed draft as its one line: what went out, who confirmed it, and a task to open. */
-export function confirmedDraft(
-  snapshot: LanGroupSnapshot,
-  draft: LanGroupDraft,
-): { readonly count: number; readonly openTaskId: LanGroupTaskId | null } {
-  const requirements = new Set<string>(
-    snapshot.requirements.filter((entry) => entry.draftId === draft.id).map((entry) => entry.id),
-  );
+export function confirmedDraft(snapshot: LanGroupSnapshot, draft: LanGroupDraft) {
+  const entries = snapshot.requirements.filter((entry) => entry.draftId === draft.id);
+  const requirements = new Set(entries.map((entry) => entry.id));
   const tasks = snapshot.tasks.filter(
     (task) => task.requirementId !== null && requirements.has(task.requirementId),
   );
-  return { count: tasks.length || draft.tasks.length, openTaskId: tasks[0]?.id ?? null };
+  return {
+    count: tasks.length || draft.tasks.length,
+    requirementId: entries.find((entry) => entry.parentId === null)?.id ?? null,
+    openTaskId: tasks[0]?.id ?? null,
+  };
 }
 
 /** One change a group AI card makes, for its list. Titles are as the card saw them. */

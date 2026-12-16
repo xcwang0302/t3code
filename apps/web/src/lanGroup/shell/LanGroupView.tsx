@@ -1,11 +1,5 @@
-import type { LanGroupId, LanGroupMessageId, LanGroupTaskId } from "@t3tools/contracts";
-import {
-  MessagesSquareIcon,
-  SettingsIcon,
-  SquareKanbanIcon,
-  UserRoundIcon,
-  WifiOffIcon,
-} from "lucide-react";
+import type { LanGroupId, LanGroupTaskId } from "@t3tools/contracts";
+import { EllipsisIcon, WifiOffIcon } from "lucide-react";
 import { T, useGT } from "gt-react";
 import { type ReactNode, useEffect, useState, useSyncExternalStore } from "react";
 
@@ -13,21 +7,22 @@ import { Alert, AlertDescription, AlertTitle } from "../../components/ui/alert";
 import { Button } from "../../components/ui/button";
 import { cn } from "../../lib/utils";
 import { LanGroupBoardTab } from "../board/LanGroupBoardTab";
-import { LanGroupTodoBar } from "../board/LanGroupTodoBar";
+import { useTodoItems } from "../board/LanGroupTodoBar";
 import type { LanGroupViewState } from "../client/reduce";
 import type { LanGroupBoardSelection } from "../slots";
+import { LanGroupActivity } from "./LanGroupActivity";
 import { LanGroupChat } from "./LanGroupChat";
 import { LanGroupMembersPanel } from "./LanGroupMembersPanel";
 import { LanGroupSettingsTab } from "./LanGroupSettingsTab";
 import {
-  clearMessageFocus,
+  type GroupFocusRequest,
+  clearGroupFocus,
   holdViewedGroup,
-  readMessageFocus,
-  subscribeMessageFocus,
+  readGroupFocus,
+  subscribeGroupFocus,
 } from "./mentionAlerts";
-import { memberName } from "./names";
 
-type LanGroupTab = "chat" | "board" | "settings";
+type LanGroupTab = "chat" | "activity" | "board" | "settings";
 
 /** Where the group page runs: the app (with its own server) or a browser on the group port. */
 export type LanGroupSurface = "app" | "browser";
@@ -53,12 +48,10 @@ export function LanGroupNotice({
 function TabButton({
   selected,
   onSelect,
-  icon,
   children,
 }: {
   readonly selected: boolean;
   readonly onSelect: () => void;
-  readonly icon: ReactNode;
   readonly children: ReactNode;
 }) {
   return (
@@ -68,20 +61,15 @@ function TabButton({
       aria-selected={selected}
       onClick={onSelect}
       className={cn(
-        "flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-md px-2.5 text-sm text-muted-foreground outline-none hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset [&_svg]:size-4",
-        selected && "bg-secondary font-medium text-foreground",
+        "-mb-px flex h-10 shrink-0 cursor-pointer items-center gap-1.5 border-b-2 border-transparent text-sm font-medium whitespace-nowrap text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset",
+        selected && "border-primary text-foreground",
       )}
     >
-      {icon}
       {children}
     </button>
   );
 }
 
-/**
- * The group page under its title bar: 聊天 / 群看板 / 设置与邀请, a banner while the link to the
- * owner's computer is down, and what is left once I am removed.
- */
 export function LanGroupView({
   groupId,
   view,
@@ -95,23 +83,24 @@ export function LanGroupView({
   readonly onLeave?: () => void;
 }) {
   const gt = useGT();
+  const todos = useTodoItems(view.snapshot);
   const [tab, setTab] = useState<LanGroupTab>("chat");
   const [selected, setSelected] = useState<LanGroupBoardSelection | null>(null);
-  // A message asked for from a notification: open the chat at it, once per request.
-  const focusRequest = useSyncExternalStore(subscribeMessageFocus, readMessageFocus, () => null);
-  const [focus, setFocus] = useState<{ messageId: LanGroupMessageId; token: number } | null>(null);
-  if (
-    focusRequest !== null &&
-    focusRequest.groupId === groupId &&
-    focusRequest.token !== focus?.token
-  ) {
-    setFocus({ messageId: focusRequest.messageId, token: focusRequest.token });
-    setTab("chat");
+  const request = useSyncExternalStore(subscribeGroupFocus, readGroupFocus, () => null);
+  const [focus, setFocus] = useState<GroupFocusRequest | null>(null);
+  if (request?.groupId === groupId && request.token !== focus?.token) {
+    setFocus(request);
+    if ("selection" in request) {
+      setSelected(request.selection);
+      setTab("board");
+    } else {
+      setTab("chat");
+    }
   }
-  const focusToken = focus?.token ?? null;
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- tells the notification store this page took its request
+  const focusToken = focus?.token;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- consume only the notification this group opened
   useEffect(() => {
-    if (focusToken !== null) clearMessageFocus(focusToken);
+    if (focusToken !== undefined) clearGroupFocus(focusToken);
   }, [focusToken]);
   const snapshot = view.snapshot;
   const groupName = snapshot?.group.name ?? null;
@@ -119,8 +108,9 @@ export function LanGroupView({
   useEffect(() => {
     if (groupName !== null) document.title = groupName;
   }, [groupName]);
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- tells the message alerts this group is on screen, whichever tab
-  useEffect(() => holdViewedGroup(groupId), [groupId]);
+  const discussing = tab === "chat" && !view.removed && view.snapshot !== null;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- tells the message alerts this group's discussion is on screen
+  useEffect(() => (discussing ? holdViewedGroup(groupId) : undefined), [discussing, groupId]);
 
   if (view.removed) {
     return (
@@ -150,48 +140,73 @@ export function LanGroupView({
     );
   }
 
-  const isOwner = snapshot.me === snapshot.group.ownerMemberId;
+  const settingsLabel = gt("Settings & invite", {
+    $context: "LAN group settings and invitation link",
+  });
   const openOnBoard = (selection: LanGroupBoardSelection) => {
+    setFocus(null);
     setSelected(selection);
     setTab("board");
   };
   const openTask = (taskId: LanGroupTaskId) => openOnBoard({ type: "task", taskId });
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <div className="flex h-11 shrink-0 items-center gap-1 border-b border-border px-4">
+      <div className="@container flex shrink-0 items-center gap-2 border-b border-border px-3 sm:px-4">
         <div
           role="tablist"
           aria-label={gt("Group page")}
-          className="flex min-w-0 items-center gap-1"
+          className="flex min-w-0 items-center gap-3 self-stretch @sm:gap-4"
         >
-          <TabButton
-            selected={tab === "chat"}
-            onSelect={() => setTab("chat")}
-            icon={<MessagesSquareIcon />}
-          >
+          <TabButton selected={tab === "chat"} onSelect={() => setTab("chat")}>
             <T context="LAN group tab with the messages">Chat</T>
           </TabButton>
           <TabButton
-            selected={tab === "board"}
-            onSelect={() => setTab("board")}
-            icon={<SquareKanbanIcon />}
+            selected={tab === "activity"}
+            onSelect={() => {
+              setTab("activity");
+              setFocus(null);
+            }}
           >
-            <T context="LAN group tab with the group's task board">Group board</T>
+            <T context="LAN group tab with what waits for the user and the latest changes">
+              Activity
+            </T>
+            {todos.length > 0 ? (
+              <>
+                <span
+                  aria-hidden
+                  className="min-w-5 rounded-full bg-secondary px-1.5 text-center text-xs leading-5 text-muted-foreground tabular-nums"
+                >
+                  {todos.length}
+                </span>
+                <span className="sr-only">
+                  {gt("{count} waiting for you", { count: todos.length })}
+                </span>
+              </>
+            ) : null}
           </TabButton>
           <TabButton
-            selected={tab === "settings"}
-            onSelect={() => setTab("settings")}
-            icon={<SettingsIcon />}
+            selected={tab === "board"}
+            onSelect={() => {
+              setTab("board");
+              setFocus(null);
+            }}
           >
-            <T context="LAN group tab with settings and the invite link">Settings & invite</T>
+            <T context="LAN group tab with the group's requirements and tasks">Requirements</T>
           </TabButton>
         </div>
-        <span className="ms-auto hidden min-w-0 items-center gap-1.5 truncate text-xs text-muted-foreground sm:flex">
-          <UserRoundIcon aria-hidden className="size-3.5 shrink-0" />
-          {isOwner
-            ? gt("{name} · Owner", { name: memberName(snapshot.members, snapshot.me) })
-            : gt("{name} · Member", { name: memberName(snapshot.members, snapshot.me) })}
-        </span>
+        <div className="ms-auto flex items-center gap-1">
+          <LanGroupMembersPanel snapshot={snapshot} />
+          <Button
+            size="icon-sm"
+            variant={tab === "settings" ? "secondary" : "ghost-muted"}
+            title={settingsLabel}
+            aria-label={settingsLabel}
+            aria-pressed={tab === "settings"}
+            onClick={() => setTab(tab === "settings" ? "chat" : "settings")}
+          >
+            <EllipsisIcon />
+          </Button>
+        </div>
       </div>
       {view.connection !== "connected" ? (
         <div className="shrink-0 px-4 pt-3">
@@ -208,18 +223,24 @@ export function LanGroupView({
           </Alert>
         </div>
       ) : null}
-      <LanGroupTodoBar groupId={groupId} snapshot={snapshot} onOpen={openOnBoard} />
       {tab === "chat" ? (
         <div className="flex min-h-0 flex-1">
           <LanGroupChat
             groupId={groupId}
             view={view}
             snapshot={snapshot}
-            focus={focus}
+            focus={focus && "messageId" in focus ? focus : null}
             onOpenTask={openTask}
+            onOpenBoard={openOnBoard}
           />
-          <LanGroupMembersPanel snapshot={snapshot} onOpenTask={openTask} />
         </div>
+      ) : tab === "activity" ? (
+        <LanGroupActivity
+          groupId={groupId}
+          snapshot={snapshot}
+          todos={todos}
+          onOpen={openOnBoard}
+        />
       ) : tab === "board" ? (
         <div className="flex min-h-0 flex-1 flex-col">
           <LanGroupBoardTab

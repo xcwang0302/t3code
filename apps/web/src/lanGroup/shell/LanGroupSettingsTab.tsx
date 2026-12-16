@@ -1,4 +1,5 @@
 import {
+  LAN_GROUP_NAME_MAX_LENGTH,
   LAN_GROUP_MEMBER_NAME_MAX_LENGTH,
   LAN_GROUP_MEMBER_PROFILE_FIELD_MAX_LENGTH,
   type LanGroupCommand,
@@ -56,7 +57,6 @@ import {
 } from "../ai/personalAi.logic";
 import { getLanGroupClient, sendLanGroupCommand, usePersonalAiState } from "../client/hooks";
 import { toastLanGroupFailure } from "./feedback";
-import { useGroupAis } from "./LanGroupMembersPanel";
 import type { LanGroupSurface } from "./LanGroupView";
 import { MemberMark, PresenceLabel } from "./memberBits";
 import { useMentionsOnly } from "./mentionsOnly";
@@ -257,6 +257,40 @@ function InviteRows({ groupId, snapshot }: { groupId: LanGroupId; snapshot: LanG
   );
 }
 
+function GroupNameRow({ groupId, name }: { groupId: LanGroupId; name: string }) {
+  const gt = useGT();
+  const [draft, setDraft] = useState(name);
+  const [saving, setSaving] = useState(false);
+  const update = useGroupUpdate(groupId);
+  const next = draft.trim();
+  return (
+    <form
+      className="flex items-center gap-2 px-4 py-3"
+      onSubmit={async (event) => {
+        event.preventDefault();
+        if (saving || !next || next === name) return;
+        setSaving(true);
+        await update({ type: "group.update", name: next });
+        setSaving(false);
+      }}
+    >
+      <label className="flex min-w-0 flex-1 items-center gap-3 text-sm font-medium">
+        <span className="shrink-0">{gt("Group name")}</span>
+        <Input
+          className="min-w-0 flex-1"
+          maxLength={LAN_GROUP_NAME_MAX_LENGTH}
+          disabled={saving}
+          value={draft}
+          onChange={(event) => setDraft(event.currentTarget.value)}
+        />
+      </label>
+      <Button type="submit" size="sm" disabled={saving || !next || next === name}>
+        <T context="button, saves the group name">Save</T>
+      </Button>
+    </form>
+  );
+}
+
 /** My name and job title in this group, and the user ID that tells me apart from others. */
 function MyProfileRows({ groupId, me }: { groupId: LanGroupId; me: LanGroupMember }) {
   const gt = useGT();
@@ -292,27 +326,11 @@ function MyProfileRows({ groupId, me }: { groupId: LanGroupId; me: LanGroupMembe
     } catch (error) {
       setSent(null);
       toastLanGroupFailure(gt("Could not save your profile"), error);
-    } finally {
-      setSaving(false);
     }
+    setSaving(false);
   };
   return (
     <>
-      <Row
-        title={gt("User ID")}
-        description={gt(
-          "Your ID in this group. It never changes, even when your name does, and tasks are assigned to it.",
-        )}
-        control={
-          <>
-            <code className="text-xs text-muted-foreground">{me.id}</code>
-            <Button size="xs" variant="outline" onClick={() => copyToClipboard(me.id, undefined)}>
-              {isCopied ? <CheckIcon /> : <CopyIcon />}
-              {isCopied ? gt("Copied") : gt("Copy", { $context: "button, copies the user ID" })}
-            </Button>
-          </>
-        }
-      />
       <form
         className="flex flex-col gap-2 px-4 py-3 sm:flex-row sm:items-center"
         onSubmit={(event) => {
@@ -342,6 +360,16 @@ function MyProfileRows({ groupId, me }: { groupId: LanGroupId; me: LanGroupMembe
           <T context="button, saves the member's name and job title">Save</T>
         </Button>
       </form>
+      <details className="px-4 py-2 text-xs text-muted-foreground">
+        <summary className="cursor-pointer">{gt("User ID")}</summary>
+        <div className="mt-2 flex items-center gap-2">
+          <code className="min-w-0 wrap-anywhere">{me.id}</code>
+          <Button size="xs" variant="outline" onClick={() => copyToClipboard(me.id, undefined)}>
+            {isCopied ? <CheckIcon /> : <CopyIcon />}
+            {isCopied ? gt("Copied") : gt("Copy", { $context: "button, copies the user ID" })}
+          </Button>
+        </div>
+      </details>
     </>
   );
 }
@@ -349,7 +377,6 @@ function MyProfileRows({ groupId, me }: { groupId: LanGroupId; me: LanGroupMembe
 function MemberRows({ groupId, snapshot }: { groupId: LanGroupId; snapshot: LanGroupSnapshot }) {
   const gt = useGT();
   const isOwner = snapshot.me === snapshot.group.ownerMemberId;
-  const ais = useGroupAis(snapshot);
   const remove = async (member: LanGroupMember) => {
     const confirmed = await requestConfirmDialog(
       gt("Remove {name} from the group? They lose access right away.", { name: member.name }),
@@ -380,7 +407,7 @@ function MemberRows({ groupId, snapshot }: { groupId: LanGroupId; snapshot: LanG
                 ? gt("Member, in a browser")
                 : gt("Member", { $context: "someone in a LAN group" })}
           </span>
-          <span className="ms-auto">
+          <span className="ms-auto shrink-0 whitespace-nowrap">
             <PresenceLabel presence={member.online ? "online" : "offline"} />
           </span>
           {isOwner && member.id !== snapshot.group.ownerMemberId ? (
@@ -393,16 +420,6 @@ function MemberRows({ groupId, snapshot }: { groupId: LanGroupId; snapshot: LanG
               <T context="button, removes a person from a LAN group">Remove</T>
             </Button>
           ) : null}
-        </div>
-      ))}
-      {ais.map((ai) => (
-        <div key={ai.key} className="flex min-h-12 items-center gap-2.5 px-4 py-2 text-sm">
-          <MemberMark name={ai.name} ai />
-          <span className="min-w-0 truncate font-medium">{ai.name}</span>
-          <span className="min-w-0 truncate text-xs text-muted-foreground">{ai.host}</span>
-          <span className="ms-auto">
-            <PresenceLabel presence={ai.presence} />
-          </span>
         </div>
       ))}
     </>
@@ -760,13 +777,13 @@ function AlertRow({ groupId }: { groupId: LanGroupId }) {
   const [mentionsOnly, setMentionsOnly] = useMentionsOnly(groupId);
   return (
     <Row
-      title={gt("Only alert me when I'm @-mentioned")}
+      title={gt("Only notify me about mentions and actions I need to take")}
       description={gt(
         "Other new messages from this group still count as unread. Saved on this computer.",
       )}
       control={
         <Switch
-          aria-label={gt("Only alert me when I'm @-mentioned")}
+          aria-label={gt("Only notify me about mentions and actions I need to take")}
           checked={mentionsOnly}
           onCheckedChange={setMentionsOnly}
         />
@@ -793,8 +810,14 @@ export function LanGroupSettingsTab({
   const me = snapshot.members.find((member) => member.id === snapshot.me);
   return (
     <div className="min-h-0 flex-1 overflow-y-auto scrollbar-gutter-both">
-      <WorkspacePageContainer className="gap-8">
-        <Section title={gt("Invite people")} icon={<LinkIcon />}>
+      <WorkspacePageContainer className="gap-5">
+        <Section
+          title={gt("Settings & invite", { $context: "LAN group settings and invitation link" })}
+          icon={<LinkIcon />}
+        >
+          {isOwner ? (
+            <GroupNameRow key={snapshot.group.name} groupId={groupId} name={snapshot.group.name} />
+          ) : null}
           <InviteRows groupId={groupId} snapshot={snapshot} />
         </Section>
         {me ? (
@@ -810,16 +833,23 @@ export function LanGroupSettingsTab({
         >
           <MemberRows groupId={groupId} snapshot={snapshot} />
         </Section>
-        <Section title={gt("Group AI")} icon={<BotIcon />}>
-          <GroupAiRows groupId={groupId} snapshot={snapshot} surface={surface} />
-        </Section>
-        {surface === "app" ? <MyAiSection groupId={groupId} snapshot={snapshot} /> : null}
         <Section
           title={gt("Alerts", { $context: "settings for new message alerts" })}
           icon={<BellIcon />}
         >
           <AlertRow groupId={groupId} />
         </Section>
+        <details>
+          <summary className="cursor-pointer px-4 text-sm font-medium">
+            {gt("Advanced settings")}
+          </summary>
+          <div className="mt-4 flex flex-col gap-5">
+            <Section title={gt("Group AI")} icon={<BotIcon />}>
+              <GroupAiRows groupId={groupId} snapshot={snapshot} surface={surface} />
+            </Section>
+            {surface === "app" ? <MyAiSection groupId={groupId} snapshot={snapshot} /> : null}
+          </div>
+        </details>
         {!isOwner && surface === "app" && onLeave ? (
           <div>
             <Button

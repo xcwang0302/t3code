@@ -26,9 +26,13 @@ import { useNowMinute } from "../../hooks/useNowMinute";
 import { observeIntersection } from "../../lib/observeIntersection";
 import { cn } from "../../lib/utils";
 import { formatDayAwareTimestamp } from "../../timestampFormat";
+import { chatRows } from "../ai/cards.logic";
 import { LanGroupMessageCardView } from "../ai/LanGroupMessageCardView";
+import { LanGroupProgressSummary } from "../ai/LanGroupProgressSummary";
+import { indexTasks } from "../board/lanGroupBoard.logic";
 import { sendLanGroupCommand } from "../client/hooks";
 import { mentionsMember, type LanGroupViewState } from "../client/reduce";
+import type { LanGroupBoardSelection } from "../slots";
 import {
   joinSeqs,
   messageReaders,
@@ -40,6 +44,7 @@ import {
 import { LanGroupComposer } from "./LanGroupComposer";
 import { LanGroupMessageFiles } from "./LanGroupFiles";
 import { LanGroupMarkdown } from "./LanGroupMarkdown";
+import { LanGroupSharedMessage } from "./LanGroupSharedMessage";
 import { mentionCandidates, mentionKey, type MentionCandidate } from "./mentions";
 import { actorName } from "./names";
 
@@ -139,7 +144,9 @@ function ChatMessage({
   joins,
   onReply,
   onOpenTask,
+  onOpenBoard,
 }: {
+  readonly onOpenBoard?: ((selection: LanGroupBoardSelection) => void) | undefined;
   readonly groupId: LanGroupId;
   readonly message: LanGroupMessage;
   readonly snapshot: LanGroupSnapshot;
@@ -161,6 +168,7 @@ function ChatMessage({
       <LanGroupMessageCardView
         groupId={groupId}
         card={message.card}
+        onOpenBoard={onOpenBoard}
         view={view}
         onOpenTask={onOpenTask}
       />
@@ -187,10 +195,32 @@ function ChatMessage({
         : gt("Reply to {name}: {text}", {
             name: actorName(snapshot.members, parent.author, m),
             text:
-              parent.text.length > QUOTE_LENGTH
+              parent.share?.title ??
+              (parent.text.length > QUOTE_LENGTH
                 ? `${parent.text.slice(0, QUOTE_LENGTH)}…`
-                : parent.text,
+                : parent.text),
           });
+  const content = (
+    <>
+      {quote !== null ? (
+        <span className="mb-1 line-clamp-2 border-s-2 border-input ps-2 text-xs text-muted-foreground">
+          {quote}
+        </span>
+      ) : null}
+      {message.text !== "" ? (
+        <LanGroupMarkdown
+          text={message.text}
+          mentions={message.mentions}
+          {...(message.mentionSpans === undefined ? {} : { mentionSpans: message.mentionSpans })}
+          candidates={candidates}
+          myKey={mentionKey({ type: "member", memberId: snapshot.me })}
+        />
+      ) : null}
+    </>
+  );
+  const files = message.attachments?.length ? (
+    <LanGroupMessageFiles groupId={groupId} attachments={message.attachments} />
+  ) : null;
   return (
     <article
       data-message-id={message.id}
@@ -202,11 +232,18 @@ function ChatMessage({
       )}
       aria-label={mentionsMe ? gt("{name} mentioned you", { name }) : undefined}
     >
-      <div className="flex items-center gap-2 text-xs text-muted-foreground">
+      <div className="flex max-w-full items-center gap-2 text-xs text-muted-foreground">
         {mine ? null : <ActorGlyph actor={message.author} />}
-        <span className="font-medium text-foreground">{name}</span>
-        <time dateTime={message.createdAt}>{time}</time>
-        <span className="opacity-0 group-hover/message:opacity-100 focus-within:opacity-100 pointer-coarse:opacity-100">
+        <span className="truncate font-medium text-foreground">{name}</span>
+        <time className="shrink-0" dateTime={message.createdAt}>
+          {time}
+        </time>
+        <span
+          className={cn(
+            "opacity-0 group-hover/message:opacity-100 focus-within:opacity-100 pointer-coarse:opacity-100",
+            mine && "order-first",
+          )}
+        >
           <Button
             size="xs"
             variant="ghost-muted"
@@ -218,34 +255,26 @@ function ChatMessage({
           </Button>
         </span>
       </div>
-      {message.text !== "" || quote !== null ? (
+      {message.share ? (
+        <LanGroupSharedMessage
+          share={message.share}
+          text={message.text}
+          content={content}
+          files={files}
+          requirements={snapshot.requirements}
+          onOpenBoard={onOpenBoard}
+        />
+      ) : message.text !== "" || quote !== null ? (
         <div
           className={cn(
             "flex max-w-[80%] min-w-0 flex-col rounded-2xl bg-message px-3.5 py-2 text-sm leading-relaxed text-message-foreground [overflow-wrap:anywhere]",
             mentionsMe && "rounded-s-md border-s-3 border-warning bg-warning-surface",
           )}
         >
-          {quote !== null ? (
-            <span className="mb-1 line-clamp-2 border-s-2 border-input ps-2 text-xs text-muted-foreground">
-              {quote}
-            </span>
-          ) : null}
-          {message.text !== "" ? (
-            <LanGroupMarkdown
-              text={message.text}
-              mentions={message.mentions}
-              {...(message.mentionSpans === undefined
-                ? {}
-                : { mentionSpans: message.mentionSpans })}
-              candidates={candidates}
-              myKey={mentionKey({ type: "member", memberId: snapshot.me })}
-            />
-          ) : null}
+          {content}
         </div>
       ) : null}
-      {message.attachments !== undefined && message.attachments.length > 0 ? (
-        <LanGroupMessageFiles groupId={groupId} attachments={message.attachments} />
-      ) : null}
+      {!message.share && files && <div className="max-w-[80%] min-w-0">{files}</div>}
       {card !== null ? <div className="w-full max-w-xl">{card}</div> : null}
       {mine ? <ReadLine message={message} snapshot={snapshot} joins={joins} /> : null}
     </article>
@@ -259,7 +288,9 @@ export function LanGroupChat({
   snapshot,
   focus,
   onOpenTask,
+  onOpenBoard,
 }: {
+  readonly onOpenBoard?: ((selection: LanGroupBoardSelection) => void) | undefined;
   readonly groupId: LanGroupId;
   readonly view: LanGroupViewState;
   readonly snapshot: LanGroupSnapshot;
@@ -290,11 +321,20 @@ export function LanGroupChat({
   const messages = snapshot.messages;
   const candidates = mentionCandidates(snapshot.members, m);
   const byId = new Map(messages.map((message) => [message.id, message]));
-  const firstUnread = messages.find(
-    (message) => message.seq > dividerSeq && !isMine(message, snapshot),
-  );
+  const focusId = focus?.messageId ?? null;
+  const byTask = indexTasks({
+    tasks: snapshot.tasks,
+    requirements: snapshot.requirements,
+    members: snapshot.members,
+  });
+  const rows = chatRows(messages, byTask, focusId);
+  const firstUnread = rows.find(
+    ({ message }) => message.seq > dividerSeq && !isMine(message, snapshot),
+  )?.message;
   const joins = joinSeqs(messages);
-  const rowSeqs = messages.map((message) => message.seq).join(",");
+  // Earlier progress updates folded into a later summary must not hold up intervening chat.
+  const displayedMessages = rows.map((row) => row.message);
+  const rowSeqs = displayedMessages.map((message) => message.seq).join(",");
   const latestId = messages.at(-1)?.id ?? null;
   const lastIsMine = messages.at(-1) !== undefined && isMine(messages.at(-1)!, snapshot);
   const nowMs = Date.parse(`${nowMinute}Z`);
@@ -313,7 +353,7 @@ export function LanGroupChat({
   const noteSeen = useEffectEvent(() => {
     if (!readAttention()) return;
     for (const seq of visibleRef.current) seenRef.current.add(seq);
-    const upTo = seenUpTo(messages, snapshot.readSeq, seenRef.current, snapshot.me);
+    const upTo = seenUpTo(displayedMessages, snapshot.readSeq, seenRef.current, snapshot.me);
     setSeenSeq((current) => Math.max(current, upTo));
   });
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- watches which message rows the scrolling list shows, so only messages that appeared count as read
@@ -321,9 +361,10 @@ export function LanGroupChat({
     const scroller = scrollRef.current;
     if (scroller === null) return;
     const visible = visibleRef.current;
-    const stops = rowSeqs.split(",").flatMap((value) => {
-      const row = scroller.querySelector(`[data-seq="${value}"]`);
-      if (row === null) return [];
+    const elements = scroller.querySelectorAll("[data-seq]");
+    const stops = rowSeqs.split(",").flatMap((value, index) => {
+      const row = elements[index];
+      if (!row) return [];
       const seq = Number(value);
       return observeIntersection(
         row,
@@ -339,7 +380,7 @@ export function LanGroupChat({
       for (const stop of stops) stop();
       visible.clear();
     };
-  }, [rowSeqs]);
+  }, [rowSeqs, visibleRef]);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- what is on screen counts once the window comes to the front
   useEffect(() => {
     if (attentive) noteSeen();
@@ -381,7 +422,6 @@ export function LanGroupChat({
   }, []);
 
   const focusToken = focus?.token ?? null;
-  const focusId = focus?.messageId ?? null;
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- scrolls a message asked for by a notification into view once its row exists
   useLayoutEffect(() => {
     const scroller = scrollRef.current;
@@ -392,6 +432,24 @@ export function LanGroupChat({
     focusedTokenRef.current = focusToken;
     row.scrollIntoView({ block: "center" });
   }, [focusToken, focusId, latestId]);
+
+  const renderMessage = (message: LanGroupMessage) => (
+    <ChatMessage
+      key={message.id}
+      groupId={groupId}
+      message={message}
+      snapshot={snapshot}
+      view={view}
+      candidates={candidates}
+      parent={message.replyTo === null ? null : (byId.get(message.replyTo) ?? null)}
+      time={formatDayAwareTimestamp(message.createdAt, timestampFormat, nowMs, undefined, m)}
+      highlighted={message.id === focusId}
+      joins={joins}
+      onReply={() => setReplyTo(message)}
+      onOpenTask={onOpenTask}
+      onOpenBoard={onOpenBoard}
+    />
+  );
 
   return (
     <section
@@ -405,7 +463,7 @@ export function LanGroupChat({
           </p>
         ) : (
           <ol className="chat-content-lane flex flex-col gap-4 px-4 pt-4 pb-3">
-            {messages.map((message) => (
+            {rows.map(({ message, summary }) => (
               <li key={message.id} data-seq={message.seq} className="flex flex-col gap-4">
                 {message === firstUnread ? (
                   <div
@@ -418,25 +476,19 @@ export function LanGroupChat({
                     <span aria-hidden className="h-px flex-1 bg-primary/40" />
                   </div>
                 ) : null}
-                <ChatMessage
-                  groupId={groupId}
-                  message={message}
-                  snapshot={snapshot}
-                  view={view}
-                  candidates={candidates}
-                  parent={message.replyTo === null ? null : (byId.get(message.replyTo) ?? null)}
-                  time={formatDayAwareTimestamp(
-                    message.createdAt,
-                    timestampFormat,
-                    nowMs,
-                    undefined,
-                    m,
-                  )}
-                  highlighted={message.id === focusId}
-                  joins={joins}
-                  onReply={() => setReplyTo(message)}
-                  onOpenTask={onOpenTask}
-                />
+                {summary ? (
+                  <LanGroupProgressSummary
+                    requirement={summary.requirement}
+                    byId={byTask}
+                    snapshot={snapshot}
+                    onOpenTask={onOpenTask}
+                    onOpenBoard={onOpenBoard}
+                  >
+                    {summary.messages.map(renderMessage)}
+                  </LanGroupProgressSummary>
+                ) : (
+                  renderMessage(message)
+                )}
               </li>
             ))}
           </ol>

@@ -1,5 +1,6 @@
 import type {
   LanGroupAiAction,
+  LanGroupAttachmentId,
   LanGroupId,
   LanGroupMemberId,
   LanGroupSnapshot,
@@ -8,10 +9,12 @@ import type {
 } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
+import { indexTasks } from "../board/lanGroupBoard.logic";
 import { createFakeLanGroupClient } from "../client/fakeClient";
 import {
   actionLines,
   canDecideDraft,
+  chatRows,
   draftCardRows,
   draftUnpicked,
   memberEventLine,
@@ -48,31 +51,84 @@ const progress = (fields: Partial<LanGroupTaskProgress>): LanGroupTaskProgress =
   ...fields,
 });
 
+describe("chatRows", () => {
+  it("anchors a requirement at its last update without consuming intervening chat or attachments", () => {
+    const snapshot = fakeSnapshot();
+    const first = snapshot.messages[4]!;
+    const chat = { ...snapshot.messages[1]!, seq: 6 };
+    const last = { ...snapshot.messages[5]!, seq: 7 };
+    const file = {
+      ...last,
+      seq: 8,
+      attachments: [
+        {
+          id: "file" as LanGroupAttachmentId,
+          name: "notes.txt",
+          mimeType: "text/plain",
+          bytes: 12,
+        },
+      ],
+    };
+    const tasks = snapshot.tasks.map((task) =>
+      task.id === "task-tests"
+        ? { ...task, requirementId: taskOf(snapshot, "task-release").requirementId }
+        : task,
+    );
+    const rows = chatRows([first, chat, last, file], indexTasks({ ...snapshot, tasks }), null);
+    expect(rows.map((row) => row.message.seq)).toEqual([6, 7, 8]);
+    expect(rows[1]?.summary?.requirement.id).toBe("req-excel");
+    expect(rows[1]?.summary?.messages).toEqual([first, last]);
+    expect(rows[2]?.summary).toBeNull();
+  });
+
+  it("keeps focused, failed, approval and individual review cards directly actionable", () => {
+    const snapshot = fakeSnapshot();
+    const message = snapshot.messages[5]!;
+    const task = taskOf(snapshot, "task-tests");
+    const rows = (patch: Partial<LanGroupTask>, focus = false) =>
+      chatRows(
+        [message],
+        indexTasks({ ...snapshot, tasks: [{ ...task, ...patch }] }),
+        focus ? message.id : null,
+      );
+    expect(rows({}, true)[0]?.summary).toBeNull();
+    for (const stage of ["waiting-approval", "failed", "declined"] as const) {
+      expect(rows({ progress: progress({ stage }) })[0]?.summary).toBeNull();
+    }
+    expect(rows({ progress: progress({ checks: "failing" }) })[0]?.summary).toBeNull();
+    expect(
+      rows({
+        column: "review",
+        review: { mode: "reviewer", reviewer: { type: "member", memberId: snapshot.me } },
+      })[0]?.summary,
+    ).toBeNull();
+    expect(rows({ requirementId: null })[0]?.summary).toBeNull();
+  });
+});
+
 describe("progressCardView", () => {
   it("follows the task's current round from start to review", () => {
     const snapshot = fakeSnapshot();
     expect(progressCardView(taskOf(snapshot, "task-tests"))).toMatchObject({
       status: "pr-opened",
-      stepsReached: 2,
       prUrl: "https://example.invalid/pull/43",
       checks: "pending",
     });
     const done = progressCardView(taskOf(snapshot, "task-export"));
-    expect(done).toMatchObject({ status: "done", stepsReached: 3, checks: "passing" });
+    expect(done).toMatchObject({ status: "done", checks: "passing" });
     expect(done.summary).toContain("Excel");
 
     const base: LanGroupTask = taskOf(snapshot, "task-tests");
     const at = (fields: Partial<LanGroupTask>) => progressCardView({ ...base, ...fields });
     expect(at({ progress: null, column: "todo" })).toMatchObject({
       status: "waiting",
-      stepsReached: 0,
     });
     for (const stage of ["waiting-approval", "declined", "failed"] as const) {
       expect(at({ progress: progress({ stage }) }).status).toBe(stage);
     }
     expect(
       at({ progress: progress({ stage: "awaiting-review", summary: "Ready" }) }),
-    ).toMatchObject({ status: "awaiting-review", stepsReached: 3, summary: "Ready" });
+    ).toMatchObject({ status: "awaiting-review", summary: "Ready" });
   });
 
   it("shows a returned task as sent back until its next round reports, keeping its pull request", () => {

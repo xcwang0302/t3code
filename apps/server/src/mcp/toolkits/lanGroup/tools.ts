@@ -1,8 +1,18 @@
 import {
+  IsoDateTime,
+  LAN_GROUP_ATTACHMENT_MAX_BYTES,
+  LAN_GROUP_MESSAGE_ATTACHMENTS_MAX,
+  LAN_GROUP_MESSAGE_MAX_LENGTH,
   LAN_GROUP_RETURN_REASON_MAX_LENGTH,
+  LAN_GROUP_SHARE_TITLE_MAX_LENGTH,
+  LAN_GROUP_SNAPSHOT_MESSAGE_LIMIT,
   LAN_GROUP_TASK_CHANGE_PROPOSALS_MAX,
   LanGroupAttachmentId,
+  LanGroupId,
+  LanGroupMessageId,
   LanGroupReviewReturn,
+  LanGroupShare,
+  NonNegativeInt,
   LanGroupTaskChangeId,
   LanGroupTaskId,
   OrchestratorMcpFailure,
@@ -10,13 +20,17 @@ import {
   TrimmedString,
 } from "@t3tools/contracts";
 import * as Digest from "effect/crypto/Digest";
+import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import { McpSchema, Tool, Toolkit } from "effect/ai";
 
 import { LanGroupJobThreads } from "../../../lanGroup/ai/jobThreads.ts";
 import { LanGroupClient } from "../../../lanGroup/ports/LanGroupClient.ts";
 import { LanGroupUplink } from "../../../lanGroup/ports/LanGroupUplink.ts";
+import * as ServerConfig from "../../../config.ts";
 import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
+import * as ProjectService from "../../../project/ProjectService.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 
 const member = Schema.String.annotate({ description: "The member's name as the group shows it." });
@@ -110,8 +124,76 @@ const LanGroupReviewVerdictTool = Tool.make("lan_group_review_verdict", {
   .annotate(Tool.OpenWorld, true)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenOutsideLanGroupJobThreads);
 
+const LanGroupReadMessagesTool = Tool.make("lan_group_read_messages", {
+  description: `Read the newest chat messages of a LAN group this machine is in, oldest first. \`group\` is the group's name or id; leave it out in a LAN group task (it reads only its own group) or when there is only one group. \`limit\` defaults to 50, at most ${LAN_GROUP_SNAPSHOT_MESSAGE_LIMIT}. Returns each message's author as the group names them, its text as sent, and the titles of files and shares it carries, or why the group cannot be read.`,
+  parameters: Schema.Struct({
+    group: Schema.optionalKey(TrimmedNonEmptyString),
+    limit: Schema.optionalKey(
+      Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: LAN_GROUP_SNAPSHOT_MESSAGE_LIMIT })),
+    ),
+  }),
+  success: Schema.Struct({
+    group: Schema.Struct({ id: LanGroupId, name: Schema.String }),
+    messages: Schema.Array(
+      Schema.Struct({
+        id: LanGroupMessageId,
+        seq: NonNegativeInt,
+        author: Schema.String,
+        text: Schema.String,
+        files: Schema.optionalKey(Schema.Array(Schema.String)),
+        shared: Schema.optionalKey(LanGroupShare.mapFields(({ kind, title }) => ({ kind, title }))),
+        replyTo: Schema.optionalKey(LanGroupMessageId),
+        createdAt: IsoDateTime,
+      }),
+    ),
+  }),
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies: [McpInvocationContext.McpInvocationContext, LanGroupJobThreads, LanGroupClient],
+})
+  .annotate(Tool.Readonly, true)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.OpenWorld, true)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
+const LanGroupSendMessageTool = Tool.make("lan_group_send_message", {
+  description: `Post to the chat of a LAN group this machine is in. Only when the user asks you to share something there, such as this conversation's conclusion or files from it. Everyone in the group sees it as from the user's AI. \`title\` names what is shared. \`text\` is what readers see: write it for people who did not follow this conversation; put long material in a file and share that. \`files\` are paths in this thread's workspace: at most ${LAN_GROUP_MESSAGE_ATTACHMENTS_MAX}, ${LAN_GROUP_ATTACHMENT_MAX_BYTES / (1024 * 1024)} MiB each, full-access threads only, no symbolic links or credential files. \`requirement\` ties it to a requirement on the group's board, by id or title. \`group\` is the group's name or id; leave it out when there is only one group. A LAN group task's thread posts only to its own group, and a group AI task's thread not at all. Returns the message's id, or why the group refused.`,
+  parameters: Schema.Struct({
+    group: Schema.optionalKey(TrimmedNonEmptyString),
+    title: TrimmedNonEmptyString.check(Schema.isMaxLength(LAN_GROUP_SHARE_TITLE_MAX_LENGTH)),
+    text: TrimmedNonEmptyString.check(Schema.isMaxLength(LAN_GROUP_MESSAGE_MAX_LENGTH)),
+    files: Schema.optionalKey(
+      Schema.Array(TrimmedNonEmptyString).check(
+        Schema.isMinLength(1),
+        Schema.isMaxLength(LAN_GROUP_MESSAGE_ATTACHMENTS_MAX),
+      ),
+    ),
+    requirement: Schema.optionalKey(TrimmedNonEmptyString),
+  }),
+  success: Schema.Struct({ messageId: LanGroupMessageId }),
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies: [
+    McpInvocationContext.McpInvocationContext,
+    ThreadManagementService.ThreadManagementService,
+    ProjectService.ProjectService,
+    LanGroupJobThreads,
+    LanGroupClient,
+    LanGroupUplink,
+    FileSystem.FileSystem,
+    Path.Path,
+    Digest.Digest,
+    ServerConfig.ServerConfig,
+  ],
+})
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.OpenWorld, true)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
 export const LanGroupToolkit = Toolkit.make(
   LanGroupDelegateTool,
   LanGroupProposeTaskChangeTool,
   LanGroupReviewVerdictTool,
+  LanGroupReadMessagesTool,
+  LanGroupSendMessageTool,
 );

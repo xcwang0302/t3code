@@ -7,20 +7,12 @@ import {
   LAN_GROUP_RETURN_REASON_MAX_LENGTH,
 } from "@t3tools/contracts";
 import { useGT } from "gt-react";
-import {
-  CheckIcon,
-  ChevronRightIcon,
-  ClipboardCheckIcon,
-  FileTextIcon,
-  Undo2Icon,
-  XIcon,
-} from "lucide-react";
+import { ChevronRightIcon, ClipboardCheckIcon, Undo2Icon, XIcon } from "lucide-react";
 import { useState } from "react";
 
 import { Button } from "../../components/ui/button";
 import { Textarea } from "../../components/ui/textarea";
 import { sendLanGroupCommand } from "../client/hooks";
-import { LanGroupMessageFiles } from "../shell/LanGroupFiles";
 import type { LanGroupBoardSelection } from "../slots";
 import {
   canSettleWholeReview,
@@ -30,8 +22,9 @@ import {
   waitedOnBy,
   wholeReview,
 } from "./lanGroupBoard.logic";
+import { LanGroupDelivery } from "./LanGroupDelivery";
 import { LanGroupDocLinks } from "./LanGroupDocLinks";
-import { AssigneeTag, ChecksMark, PullRequestLink, useAssigneeName } from "./LanGroupTaskMarks";
+import { useAssigneeName, useWaitLabel } from "./LanGroupTaskMarks";
 
 /**
  * A requirement's or sub-requirement's whole review, once every task reviewing with it is
@@ -55,6 +48,7 @@ export function LanGroupWholeReview({
   const gt = useGT();
   const { members, me } = snapshot;
   const nameOf = useAssigneeName(members);
+  const waitLabel = useWaitLabel(byId);
   const { open, items, missing } = wholeReview(requirement, byId);
   const allowed = canSettleWholeReview(requirement, me, snapshot.group.ownerMemberId, members);
   const settles =
@@ -95,7 +89,17 @@ export function LanGroupWholeReview({
   const sentBack = items.filter((task) => returns.has(task.id));
   const passing = items.length - sentBack.length;
   const reasonsMissing = sentBack.some((task) => (returns.get(task.id) ?? "").trim() === "");
-  const reviewerName = nameOf(requirement.reviewer);
+
+  const nextAction = () => {
+    if (missing) return gt("Waiting for {name} to deliver", { name: nameOf(missing.assignee) });
+    if (!open) {
+      const wait = items.flatMap((task) => lanGroupTaskWaits(task, byId))[0];
+      return wait ? waitLabel(wait) : gt("Nothing waits for a check");
+    }
+    return settles
+      ? gt("Review each delivery, then pass all or send items back.")
+      : gt("Waiting for {name}'s review", { name: nameOf(requirement.reviewer) });
+  };
 
   const setReturn = (task: LanGroupTask, reason: string | null) => {
     const updated = new Map(returns);
@@ -168,34 +172,22 @@ export function LanGroupWholeReview({
         <h2 className="mt-1 text-base leading-6 font-semibold break-words text-foreground">
           {gt("{title} · Whole review", { title: requirement.title })}
         </h2>
-        <p className="mt-0.5 text-xs text-muted-foreground">
-          {missing
-            ? gt("Waiting for {name} to deliver", { name: nameOf(missing.assignee) })
-            : next.length === 0
-              ? gt("{count} delivered · {name} reviews", {
-                  count: items.length,
-                  name: reviewerName,
-                })
-              : gt("{count} delivered · {name} reviews · “{next}” starts once it passes", {
-                  count: items.length,
-                  name: reviewerName,
-                  next: next[0]?.title ?? "",
-                })}
-        </p>
+        {outcome === null ? (
+          <p className="mt-1 text-xs font-medium text-foreground">{nextAction()}</p>
+        ) : null}
+        {next[0] ? (
+          <p className="mt-1 text-xs text-muted-foreground">
+            {gt("“{next}” starts once it passes", { next: next[0].title })}
+          </p>
+        ) : null}
         {scope.changed && outcome === null ? (
           <p role="status" className="mt-2 text-xs text-muted-foreground">
             {gt("The review scope changed. Please review it again.")}
           </p>
         ) : null}
-        {!open && outcome === null ? (
-          <p className="mt-2 text-xs text-muted-foreground">
-            {gt("Not everything here is delivered yet, so it cannot be reviewed.")}
-          </p>
-        ) : null}
 
         <ol className="mt-3 flex flex-col gap-2">
           {items.map((task, index) => {
-            const progress = task.progress?.round === task.round ? task.progress : null;
             const reason = returns.get(task.id);
             return (
               <li
@@ -203,22 +195,17 @@ export function LanGroupWholeReview({
                 aria-label={task.title}
                 className="flex flex-col gap-1.5 rounded-lg border border-border bg-card px-3 py-2"
               >
-                <div className="flex min-w-0 items-center gap-1.5 text-sm">
-                  <span className="shrink-0 font-semibold tabular-nums">{index + 1}</span>
+                <div className="flex min-w-0 items-start gap-1.5 text-sm leading-6">
+                  <span className="shrink-0 text-xs leading-6 text-muted-foreground tabular-nums">
+                    {index + 1}
+                  </span>
                   <button
                     type="button"
                     onClick={() => onSelect({ type: "task", taskId: task.id })}
-                    className="min-w-0 cursor-pointer truncate text-left font-semibold outline-none hover:underline focus-visible:underline"
+                    className="min-w-0 flex-1 cursor-pointer text-left font-medium wrap-anywhere outline-none hover:underline focus-visible:underline"
                   >
                     {task.title}
                   </button>
-                  <AssigneeTag
-                    assignee={task.assignee}
-                    members={members}
-                    me={me}
-                    className="text-xs text-muted-foreground"
-                  />
-                  <span className="flex-1" />
                   {settles ? (
                     <Button
                       size="xs"
@@ -238,41 +225,7 @@ export function LanGroupWholeReview({
                     </Button>
                   ) : null}
                 </div>
-                {progress?.prUrl != null ? (
-                  <span className="flex min-w-0 items-center gap-2 text-xs">
-                    <PullRequestLink url={progress.prUrl} title={progress.prTitle} />
-                    <span className="flex-1" />
-                    <ChecksMark checks={progress.checks} withLabel />
-                  </span>
-                ) : null}
-                {progress?.summary != null ? (
-                  <p className="text-sm leading-6 whitespace-pre-wrap">{progress.summary}</p>
-                ) : null}
-                {progress !== null && progress.screenshots.length > 0 ? (
-                  <LanGroupMessageFiles groupId={groupId} attachments={progress.screenshots} />
-                ) : null}
-                {task.acceptanceCriteria.length > 0 ? (
-                  <ul className="flex flex-col gap-0.5 text-xs">
-                    {task.acceptanceCriteria.map((criterion) => (
-                      <li key={criterion} className="flex items-start gap-1.5">
-                        <CheckIcon aria-hidden className="mt-0.5 size-3 shrink-0 text-success" />
-                        {criterion}
-                      </li>
-                    ))}
-                  </ul>
-                ) : null}
-                {task.docLinks.map((link) => (
-                  <a
-                    key={link.id}
-                    href={link.url}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="flex min-w-0 items-center gap-1.5 text-xs outline-none hover:underline focus-visible:underline"
-                  >
-                    <FileTextIcon aria-hidden className="size-3.5 shrink-0 text-info-foreground" />
-                    <span className="truncate">{link.title}</span>
-                  </a>
-                ))}
+                <LanGroupDelivery groupId={groupId} task={task} inReview />
                 {reason !== undefined ? (
                   <label className="flex flex-col gap-1 text-xs text-muted-foreground">
                     {gt("Why it goes back")}
@@ -323,11 +276,9 @@ export function LanGroupWholeReview({
             </p>
           ) : null}
         </div>
-      ) : open ? (
+      ) : open && allowed ? (
         <p className="border-t border-border px-3 py-2.5 text-xs text-muted-foreground">
-          {allowed
-            ? gt("You worked on an item in this review. Another reviewer must submit it.")
-            : gt("Waiting for {name}'s review", { name: reviewerName })}
+          {gt("You worked on an item in this review. Another reviewer must submit it.")}
         </p>
       ) : null}
     </div>

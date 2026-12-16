@@ -6,17 +6,19 @@ import {
   type LanGroupId,
   type LanGroupMessage,
   type LanGroupMessageId,
+  type LanGroupSnapshot,
 } from "@t3tools/contracts";
 import { assert, describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
 import "~/index.css";
 
-import { render } from "../../../test/render";
+import { act, render } from "../../../test/render";
 import { createFakeLanGroupClient } from "../client/fakeClient";
 import { setLanGroupClientForTesting } from "../client/hooks";
 import { useLanGroupStream } from "./groupStreams";
 import { LanGroupView } from "./LanGroupView";
+import { requestMessageFocus } from "./mentionAlerts";
 
 const GROUP = "group-export" as LanGroupId;
 
@@ -47,7 +49,7 @@ type Handler = (
 ) => Promise<LanGroupCommandResult> | null;
 
 /** The prototype's group as 张三, on the browser page, with `handle` answering some commands. */
-function group(handle: Handler = () => null) {
+function group(handle: Handler = () => null, prepare = (snapshot: LanGroupSnapshot) => snapshot) {
   const fake = createFakeLanGroupClient();
   const command = vi.fn(
     (groupId: LanGroupId, next: LanGroupCommand, requestId?: string) =>
@@ -65,12 +67,12 @@ function group(handle: Handler = () => null) {
             item.type === "snapshot"
               ? {
                   ...item,
-                  snapshot: {
+                  snapshot: prepare({
                     ...item.snapshot,
                     messages: [...item.snapshot.messages, withFiles].toSorted(
                       (a, b) => a.seq - b.seq,
                     ),
-                  },
+                  }),
                 }
               : item,
           ),
@@ -101,6 +103,168 @@ const fileInput = () =>
   document.querySelector<HTMLInputElement>('form[aria-label="Write a message"] input[type=file]')!;
 
 describe("LanGroupChat", () => {
+  it("opens a shared transcript on demand without loading its markup and goes to its requirement", async () => {
+    const text = "A shared decision\n".repeat(30) + "End of discussion";
+    using _group = group(undefined, (snapshot) => ({
+      ...snapshot,
+      messages: [
+        {
+          ...withFiles,
+          text,
+          share: {
+            kind: "selection",
+            title: "Export review",
+            requirementId: snapshot.requirements[0]!.id,
+          },
+        },
+      ],
+    }));
+    await using screen = await render(<Group />);
+    await expect.element(screen.getByText("Export review")).toBeVisible();
+    await expect.element(screen.getByText(/End of discussion/)).not.toBeInTheDocument();
+    await screen.getByRole("button", { name: "Show shared text" }).click();
+    await expect.element(screen.getByText(/End of discussion/)).toBeVisible();
+    using request = vi
+      .spyOn(window, "fetch")
+      .mockResolvedValueOnce(new Response("<b>Shared log</b>"));
+    await screen.getByRole("button", { name: "Preview log.txt" }).click();
+    const preview = page.getByRole("dialog", { name: "log.txt" });
+    await expect.element(preview.getByText("<b>Shared log</b>")).toBeVisible();
+    expect(request.mock.calls[0]?.[0]).toBe("/lan-group/v1/attachments/att-log?group=group-export");
+    await userEvent.keyboard("{Escape}");
+    await screen.getByRole("button", { name: "订单支持 Excel 导出", exact: true }).click();
+    await expect
+      .element(screen.getByRole("heading", { name: "订单支持 Excel 导出", exact: true }))
+      .toBeVisible();
+  });
+
+  it("counts delivered work, replies to one AI update and reveals the precise update from a notification", async () => {
+    using sent = group(undefined, (snapshot) => ({
+      ...snapshot,
+      readSeq: 4,
+      messages: snapshot.messages.filter(
+        (message) => message.seq <= 6 && message.id !== withFiles.id,
+      ),
+    }));
+    await using screen = await render(<Group />);
+    await expect.element(screen.getByText("3/6 delivered")).toBeVisible();
+    await textbox().click();
+    await vi.waitFor(() =>
+      expect(sent.sent("read.mark").at(-1)?.[1]).toEqual({ type: "read.mark", seq: 6 }),
+    );
+    expect(screen.container.querySelector('[data-message-id="msg-5"]')).toBeNull();
+    await screen.getByRole("button", { name: "Show task updates" }).click();
+    await screen.getByRole("button", { name: "Reply to 李四's AI", exact: true }).click();
+    await userEvent.type(textbox(), "再检查一次{Enter}");
+    await vi.waitFor(() =>
+      expect(sent.sent("message.send")[0]?.[1]).toMatchObject({ replyTo: "msg-6" }),
+    );
+    await screen.getByRole("button", { name: "Hide task updates" }).click();
+    await act(() => requestMessageFocus(GROUP, "msg-5" as LanGroupMessageId));
+    await vi.waitFor(() =>
+      expect(
+        screen.container.querySelector('[data-message-id="msg-5"][data-highlighted]')?.textContent,
+      ).toContain("改导出代码"),
+    );
+    await expect.element(screen.getByText(/加入了 Excel 导出/)).not.toBeInTheDocument();
+  });
+
+  it("advances read receipts through visible discussion before a later summary", async () => {
+    using sent = group(undefined, (snapshot) => ({
+      ...snapshot,
+      readSeq: 4,
+      messages: [
+        snapshot.messages.find((m) => m.id === "msg-5")!,
+        ...Array.from({ length: 20 }, (_, i) => ({
+          ...snapshot.messages[1]!,
+          id: ("discussion-" + i) as LanGroupMessageId,
+          seq: 6 + i,
+        })),
+        { ...snapshot.messages.find((m) => m.id === "msg-6")!, seq: 26 },
+      ],
+    }));
+    await using _screen = await render(<Group />);
+    await textbox().click();
+    await vi.waitFor(() => expect(sent.sent("read.mark").length).toBeGreaterThan(0));
+    expect(sent.sent("read.mark").at(-1)?.[1]).not.toMatchObject({ seq: 26 });
+  });
+
+  it("shows the outstanding dependency when an entire delivery is waiting", async () => {
+    using _group = group(undefined, (snapshot) => ({
+      ...snapshot,
+      tasks: snapshot.tasks.map((task) =>
+        task.requirementId?.startsWith("req-excel") && task.column !== "done"
+          ? {
+              ...task,
+              column: "review" as const,
+              waitsOn: [snapshot.tasks.find((t) => t.id === "task-login")!.id],
+            }
+          : task,
+      ),
+      requirements: snapshot.requirements.map((entry) => ({ ...entry, waitsOn: [] })),
+    }));
+    await using screen = await render(<Group />);
+    await expect
+      .element(
+        screen.getByRole("region", { name: "订单支持 Excel 导出" }).getByText(/按新设计稿改登录页/),
+      )
+      .toBeVisible();
+  });
+
+  it("keeps direct tasks behind the disclosure on a large plan, including tasks without AI updates", async () => {
+    using _group = group(undefined, (snapshot) => ({
+      ...snapshot,
+      tasks: snapshot.tasks.map((task) =>
+        task.requirementId === "req-excel-export"
+          ? { ...task, requirementId: snapshot.requirements[0]!.id }
+          : task,
+      ),
+    }));
+    await using screen = await render(<Group />);
+    const task = screen.getByRole("button", { name: "确认导出字段", exact: true });
+    await expect.element(task).not.toBeInTheDocument();
+    await screen.getByRole("button", { name: "Show task updates" }).click();
+    await task.click();
+    await expect.element(screen.getByRole("heading", { name: "确认导出字段" })).toBeVisible();
+  });
+
+  it("opens the sub-requirement from its summary and the top-level requirement from its draft", async () => {
+    using _group = group();
+    await using screen = await render(<Group />);
+    await screen.getByRole("button", { name: "导出功能 5 tasks" }).click();
+    await expect
+      .element(screen.getByRole("heading", { name: "导出功能", exact: true }))
+      .toBeVisible();
+    await screen.getByRole("tab", { name: "Chat" }).click();
+    await screen
+      .getByRole("group", { name: "订单支持 Excel 导出" })
+      .getByRole("button", { name: "View" })
+      .click();
+    await expect
+      .element(screen.getByRole("heading", { name: "订单支持 Excel 导出", exact: true }))
+      .toBeVisible();
+  });
+
+  it("points each delivered group to its own reviewer and opens my whole review", async () => {
+    using _group = group(undefined, (snapshot) => ({
+      ...snapshot,
+      requirements: snapshot.requirements.map((entry) => ({ ...entry, waitsOn: [] })),
+      tasks: snapshot.tasks.map((task) =>
+        task.requirementId?.startsWith("req-excel") && task.column !== "done"
+          ? { ...task, column: "review" }
+          : task,
+      ),
+    }));
+    await using screen = await render(<Group />);
+    await expect
+      .element(screen.getByRole("button", { name: "导出功能 Waits for 李四's review" }))
+      .toBeVisible();
+    await screen.getByRole("button", { name: "上线 Waits for your review" }).click();
+    await expect
+      .element(screen.getByRole("heading", { name: "上线 · Whole review" }))
+      .toBeVisible();
+  });
+
   it("shows Markdown with safe links, image thumbnails that open large, and files to download", async () => {
     using _group = group();
     await using screen = await render(<Group />);

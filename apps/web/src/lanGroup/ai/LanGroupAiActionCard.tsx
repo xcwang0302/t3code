@@ -118,9 +118,8 @@ export function LanGroupAiActionCard({
       // An undo over someone else's later change asks once more before it goes ahead.
       if (command.type === "ai-action.undo" && command.force !== true) setWarning(message);
       else setFailure(message);
-    } finally {
-      setSending(false);
     }
+    setSending(false);
   };
   const me = snapshot.me;
   const deciding = action.status === "pending" && action.deciders.includes(me);

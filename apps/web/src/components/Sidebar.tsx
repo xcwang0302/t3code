@@ -320,6 +320,7 @@ import {
   SidebarChromeHeader,
 } from "./sidebar/SidebarChrome";
 import { LanGroupSidebarSection } from "../lanGroup/shell/LanGroupSidebarSection";
+import { openLanGroupShare } from "../lanGroup/share/shareDialogState";
 import { SidebarHeaderIconButton, SidebarThreadHeader } from "./sidebar/SidebarThreadHeader";
 import { TooltipScrollDismissArea } from "./ui/tooltip";
 import {
@@ -3926,6 +3927,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
               canShareWithGuest: appAtomRegistry.get(
                 canShareWithGuestAtom(threadRef.environmentId),
               ),
+              canShareToGroup:
+                primaryEnvironmentId !== null &&
+                readEnvironmentScope(primaryEnvironmentId, AuthOrchestrationOperateScope),
               canTurnIntoProject: canTurnThreadIntoProject(threadRef),
               canRename: !fromSearch,
               supports: {
@@ -4078,6 +4082,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
             return;
           case "share-guest":
             openGuestShareDialog(threadRef);
+            return;
+          case "share-lan-group":
+            openLanGroupShare({ type: "thread", threadRef });
             return;
           case "regenerate-title": {
             if (isRegeneratingTitle) return;

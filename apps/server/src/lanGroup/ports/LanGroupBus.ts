@@ -13,6 +13,7 @@ import type {
   LanGroupMessage,
   LanGroupMessageCard,
   LanGroupMessageId,
+  LanGroupShare,
   ProjectId,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
@@ -31,6 +32,7 @@ export interface LanGroupPostMessageInput {
   readonly card?: LanGroupMessageCard | null;
   readonly attachments?: ReadonlyArray<LanGroupAttachment>;
   readonly mentionSpans?: ReadonlyArray<LanGroupMentionSpan>;
+  readonly share?: LanGroupShare;
 }
 
 /** A stored file and its bytes. */

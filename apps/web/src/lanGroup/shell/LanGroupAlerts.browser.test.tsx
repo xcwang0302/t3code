@@ -1,9 +1,11 @@
 import type {
+  LanGroupEvent,
   LanGroupId,
   LanGroupMemberId,
   LanGroupMessage,
   LanGroupMessageId,
   LanGroupStreamItem,
+  LanGroupSnapshot,
   LanGroupTaskId,
 } from "@t3tools/contracts";
 import { describe, expect, it, vi } from "vite-plus/test";
@@ -13,11 +15,12 @@ import "~/index.css";
 
 import { act, render } from "../../../test/render";
 import { SidebarProvider } from "../../components/ui/sidebar";
+import { groupSnapshot, groupTask, jobRequest } from "../ai/jobRequests.testkit";
 import { createFakeLanGroupClient } from "../client/fakeClient";
 import { setLanGroupClientForTesting } from "../client/hooks";
 import { LanGroupMentionNotifier } from "./LanGroupMentionNotifier";
 import { LanGroupSidebarSection } from "./LanGroupSidebarSection";
-import { holdViewedGroup, readMessageFocus } from "./mentionAlerts";
+import { holdViewedGroup, readGroupFocus } from "./mentionAlerts";
 
 const GROUP = "group-export" as LanGroupId;
 const ZHANGSAN = "member-zhangsan" as LanGroupMemberId;
@@ -45,11 +48,15 @@ function liveGroup() {
   const fake = createFakeLanGroupClient();
   let onItem: (item: LanGroupStreamItem) => void = () => undefined;
   let seq = 0;
+  let initial: LanGroupSnapshot;
   setLanGroupClientForTesting({
     ...fake,
     subscribeGroup: (groupId, next, onError) => {
       onItem = (item) => {
-        if (item.type === "snapshot") seq = item.snapshot.lastSeq;
+        if (item.type === "snapshot") {
+          seq = item.snapshot.lastSeq;
+          initial = item.snapshot;
+        }
         next(item);
       };
       return fake.subscribeGroup(groupId, onItem, onError);
@@ -58,6 +65,8 @@ function liveGroup() {
   const send = (item: LanGroupStreamItem) => act(() => onItem(item));
   return {
     send,
+    snapshot: () => initial,
+    emit: (event: LanGroupEvent) => send({ type: "event", envelope: { seq: ++seq, event } }),
     post: async (text: string, extra: Partial<LanGroupMessage> = {}) => {
       seq += 1;
       const message: LanGroupMessage = {
@@ -81,6 +90,7 @@ function liveGroup() {
     [Symbol.dispose]: () => {
       setLanGroupClientForTesting(null);
       localStorage.removeItem("t3code:lan-group:mentions-only");
+      localStorage.removeItem("t3code:lan-group:all-messages");
       localStorage.removeItem("t3code:sidebar:lan-groups-collapsed");
     },
   };
@@ -108,13 +118,16 @@ async function backdated<T>(run: () => Promise<T>): Promise<T> {
 const toasts = () => page.getByRole("region", { name: "Group messages" }).getByRole("dialog");
 
 describe("LanGroupMentionNotifier", () => {
-  it("pops new messages bottom-right, one toast per run, and opens the chat at the first", async () => {
+  it("only groups ordinary messages into alerts after opting in", async () => {
     using _focus = windowInFront();
     using group = liveGroup();
     const onOpen = vi.fn();
     await using _screen = await backdated(() =>
       render(<LanGroupMentionNotifier groupIds={[GROUP]} onOpen={onOpen} />),
     );
+    await group.post("No alert by default");
+    expect(toasts().elements()).toHaveLength(0);
+    localStorage.setItem("t3code:lan-group:all-messages", JSON.stringify([GROUP]));
     const first = await group.post("Shipped the **export**, see [the PR](https://example.test)");
     await expect
       .element(toasts())
@@ -142,8 +155,100 @@ describe("LanGroupMentionNotifier", () => {
       .getByRole("button", { name: /2 new messages/ })
       .click();
     expect(onOpen).toHaveBeenCalledWith(GROUP);
-    expect(readMessageFocus()).toMatchObject({ groupId: GROUP, messageId: first });
+    expect(readGroupFocus()).toMatchObject({ groupId: GROUP, messageId: first });
     await expect.element(toasts()).not.toBeInTheDocument();
+  });
+
+  it("only alerts the AI request's deciders and opens the request outside ordinary chat bursts", async () => {
+    using _focus = windowInFront();
+    using group = liveGroup();
+    await using _screen = await backdated(() =>
+      render(<LanGroupMentionNotifier groupIds={[GROUP]} onOpen={() => undefined} />),
+    );
+    const requestCard = async (request: ReturnType<typeof jobRequest>) => {
+      await group.emit({ type: "job-request.upserted", request });
+      return group.post("", {
+        author: { type: "member-ai", memberId: LISI },
+        card: { type: "job-request", jobId: request.jobId, requestId: request.requestId },
+      });
+    };
+    await requestCard(jobRequest({ requestId: "theirs", deciders: [LISI] }));
+    await requestCard(jobRequest({ requestId: "closed", status: "approved" }));
+    expect(toasts().elements()).toHaveLength(0);
+    const id = await requestCard(jobRequest());
+    await expect.element(toasts()).toBeVisible();
+    await toasts().getByRole("button", { name: /李四/ }).click();
+    expect(readGroupFocus()).toMatchObject({ groupId: GROUP, messageId: id });
+  });
+
+  it("alerts the group owner about a pending draft in quiet mode", async () => {
+    using _focus = windowInFront();
+    using group = liveGroup();
+    await using _screen = await backdated(() =>
+      render(<LanGroupMentionNotifier groupIds={[GROUP]} onOpen={() => undefined} />),
+    );
+    const draft = group.snapshot().drafts.find((entry) => entry.status === "pending")!;
+    await group.post("Check this draft", {
+      author: { type: "group-ai" },
+      card: { type: "task-draft", draftId: draft.id },
+    });
+    expect(toasts().elements()).toHaveLength(1);
+  });
+
+  it("waits for redelivery when a review round advances ahead of its task updates", async () => {
+    using _focus = windowInFront();
+    using group = liveGroup();
+    await using _screen = await backdated(() =>
+      render(<LanGroupMentionNotifier groupIds={[GROUP]} onOpen={() => undefined} />),
+    );
+    const requirement = group.snapshot().requirements.find((entry) => entry.id === "req-excel")!;
+    const task = groupTask({
+      column: "review",
+      requirementId: requirement.id,
+      review: { mode: "with-parent" },
+    });
+    await group.send({
+      type: "snapshot",
+      snapshot: groupSnapshot({ tasks: [task], requirements: [requirement] }),
+    });
+    await group.emit({
+      type: "requirement.upserted",
+      requirement: { ...requirement, reviewRound: 1 },
+    });
+    expect(toasts().elements()).toHaveLength(0);
+    await group.emit({ type: "task.upserted", task: { ...task, column: "todo", round: 1 } });
+    await group.emit({ type: "task.upserted", task: { ...task, round: 1 } });
+    expect(toasts().elements()).toHaveLength(1);
+  });
+
+  it("opens the board at the review even when the chat has a progress card", async () => {
+    using _focus = windowInFront();
+    using group = liveGroup();
+    const onOpen = vi.fn();
+    await using _screen = await backdated(() =>
+      render(<LanGroupMentionNotifier groupIds={[GROUP]} onOpen={onOpen} />),
+    );
+    const task = groupTask({
+      id: "task-review" as LanGroupTaskId,
+      column: "review",
+      review: { mode: "reviewer", reviewer: { type: "member", memberId: ZHANGSAN } },
+    });
+    await group.send({ type: "snapshot", snapshot: groupSnapshot({ tasks: [task] }) });
+    expect(toasts().elements()).toHaveLength(0);
+    await group.post("", { card: { type: "task-progress", taskId: task.id } });
+    await group.emit({ type: "task.upserted", task: { ...task, column: "todo" } });
+    const next = { ...task, reviewRound: task.reviewRound + 1 };
+    await group.emit({ type: "task.upserted", task: next });
+    await group.emit({ type: "task.upserted", task: { ...next, updatedAt: "later" } });
+    expect(toasts().elements()).toHaveLength(1);
+    await toasts()
+      .getByRole("button", { name: /Review/ })
+      .click();
+    expect(onOpen).toHaveBeenCalledWith(GROUP);
+    expect(readGroupFocus()).toMatchObject({
+      groupId: GROUP,
+      selection: { type: "task", taskId: task.id },
+    });
   });
 
   it("stays quiet for the group on screen, for caught-up messages, and outside @ when asked", async () => {
@@ -153,15 +258,16 @@ describe("LanGroupMentionNotifier", () => {
       render(<LanGroupMentionNotifier groupIds={[GROUP]} onOpen={() => undefined} />),
     );
     const release = holdViewedGroup(GROUP);
-    await group.post("Seen on screen");
+    const mention = { mentions: [{ type: "member" as const, memberId: ZHANGSAN }] };
+    await group.post("Seen on screen", mention);
     release();
     await group.send({ type: "connection", state: "reconnecting" });
     await group.send({ type: "connection", state: "connected" });
-    await group.post("Caught up after the reconnect");
+    await group.post("Caught up after the reconnect", mention);
     await group.send({ type: "connection", state: "reconnecting" });
     await backdated(() => group.send({ type: "connection", state: "connected" }));
-    await group.post("Live again");
-    await expect.element(toasts()).toHaveTextContent("李四导出改造小组Live again");
+    await group.post("Live again", mention);
+    await expect.element(toasts()).toHaveTextContent("李四 mentioned you导出改造小组Live again");
     expect(toasts().elements()).toHaveLength(1);
     await toasts().getByRole("button", { name: "Dismiss notification" }).click();
     await expect.element(toasts()).not.toBeInTheDocument();

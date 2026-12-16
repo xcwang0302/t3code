@@ -5,6 +5,7 @@ import { useEffect, useEffectEvent } from "react";
 import { getClientSettings } from "../../hooks/useSettings";
 import { m } from "../../i18n/messages";
 import { hasNotificationSound, playNotificationSound } from "../../threadNotifications";
+import { canDecideDraft } from "../ai/cards.logic";
 import { type MyTurn, myTurns } from "../board/lanGroupBoard.logic";
 import { mentionsMember } from "../client/reduce";
 import { watchLanGroup } from "./groupStreams";
@@ -18,6 +19,7 @@ import {
   newMessageFromOther,
   nextLiveSince,
   planMessageAlert,
+  requestBoardFocus,
   requestMessageFocus,
 } from "./mentionAlerts";
 import { isMentionsOnly } from "./mentionsOnly";
@@ -50,16 +52,55 @@ function showDesktop(title: string, body: string, tag: string, onClick: () => vo
   }
 }
 
+function needsDecision(snapshot: LanGroupSnapshot, card: LanGroupMessage["card"]) {
+  switch (card?.type) {
+    case "job-request":
+      return snapshot.jobRequests?.some(
+        (entry) =>
+          entry.jobId === card.jobId &&
+          entry.requestId === card.requestId &&
+          entry.status === "pending" &&
+          entry.deciders.includes(snapshot.me),
+      );
+    case "task-draft":
+      return snapshot.drafts.some(
+        (entry) => entry.id === card.draftId && canDecideDraft(snapshot, entry),
+      );
+    case "ai-action":
+      return snapshot.aiActions?.some(
+        (entry) =>
+          entry.id === card.actionId &&
+          entry.status === "pending" &&
+          entry.deciders.includes(snapshot.me),
+      );
+    case "task-change":
+      return snapshot.taskChanges?.some(
+        (entry) =>
+          entry.id === card.proposalId &&
+          entry.status === "pending" &&
+          entry.deciders.includes(snapshot.me),
+      );
+    default:
+      return false;
+  }
+}
+
 function alertMessage(
   groupId: LanGroupId,
   snapshot: LanGroupSnapshot,
   message: LanGroupMessage,
   open: (groupId: LanGroupId) => void,
 ) {
-  if (!firstAlert(`${groupId}:${message.id}`)) return;
   const mention = mentionsMember(message, snapshot.me);
-  // A progress card's first post is the task moving on, like its later updates.
-  if (!mention && (message.card?.type === "task-progress" || isMentionsOnly(groupId))) return;
+  const card = message.card;
+  const decision = needsDecision(snapshot, card);
+  if (
+    !decision &&
+    !mention &&
+    (card?.type === "task-progress" || card?.type === "job-request" || isMentionsOnly(groupId))
+  )
+    return;
+  if (!firstAlert(`${groupId}:${message.id}`)) return;
   const { notificationMode: mode, inAppNotificationsEnabled } = getClientSettings();
   const plan = planMessageAlert({
     mode,
@@ -70,7 +111,8 @@ function alertMessage(
   });
   if (!plan.sound && plan.show === null) return;
 
-  const burst = mention ? null : addToBurst(bursts.get(groupId), message.id, Date.now());
+  const burst =
+    mention || decision ? null : addToBurst(bursts.get(groupId), message.id, Date.now());
   if (burst !== null) bursts.set(groupId, burst);
   const merged = burst !== null && burst.count > 1;
   if (plan.sound && !merged) {
@@ -80,7 +122,18 @@ function alertMessage(
   }
   const sender = actorName(snapshot.members, message.author);
   const group = snapshot.group.name;
-  const snippet = messageSnippet(message, m);
+  const snippet =
+    decision && card?.type === "ai-action"
+      ? m(
+          msg("Decide on a change to “{title}”", {
+            title:
+              snapshot.aiActions
+                ?.find((action) => action.id === card.actionId)
+                ?.items.map((item) => item.title)
+                .join(", ") ?? message.text,
+          }),
+        )
+      : messageSnippet(message, m);
   const body = merged ? `${sender}: ${snippet}` : snippet;
   const focusId = burst?.firstMessageId ?? message.id;
   const show = () => {
@@ -129,12 +182,16 @@ function alertMessage(
           )
         : m(msg("{name} in {group}", { name: sender, group })),
     body,
-    mention ? `lan-group-mention:${groupId}` : `lan-group:${groupId}`,
+    decision
+      ? `lan-group-request:${groupId}:${message.id}`
+      : mention
+        ? `lan-group-mention:${groupId}`
+        : `lan-group:${groupId}`,
     show,
   );
 }
 
-/** It became my turn on a task (my AI waits for my yes, or my review is ready): one alert. */
+/** A task or review needs my attention. */
 function alertTurn(
   groupId: LanGroupId,
   snapshot: LanGroupSnapshot,
@@ -156,16 +213,17 @@ function alertTurn(
       hasNotificationSound(getClientSettings().notificationMode),
     );
   }
-  const title = turn.task.title;
+  const { title, selection } = turn;
   const body =
     turn.kind === "approve"
       ? m(msg("Accept “{title}” for your AI", { title }))
-      : m(msg("Review “{title}”", { title }));
-  const card = snapshot.messages.find(
-    (message) => message.card?.type === "task-progress" && message.card.taskId === turn.task.id,
-  );
+      : turn.kind === "failed"
+        ? m(msg("Failed: “{title}”", { title }))
+        : selection.type === "review"
+          ? m(msg("Review “{title}” as a whole", { title }))
+          : m(msg("Review “{title}”", { title }));
   const show = () => {
-    if (card !== undefined) requestMessageFocus(groupId, card.id);
+    requestBoardFocus(groupId, selection);
     open(groupId);
   };
   if (plan.show === "toast") {
@@ -176,8 +234,14 @@ function alertTurn(
       data: { mention: true, groupName: snapshot.group.name, onOpen: show },
     });
   } else if (plan.show === "desktop") {
-    showDesktop(snapshot.group.name, body, `lan-group-turn:${turn.key}`, show);
+    showDesktop(snapshot.group.name, body, `lan-group-turn:${groupId}:${turn.key}`, show);
   }
+}
+
+// The host publishes a new review round before its returned tasks. Only alert when
+// the review actually opens, not while the previous delivery is still on screen.
+function turnIdentity(turn: MyTurn) {
+  return turn.selection.type === "review" ? turn.selection.requirementId : turn.key;
 }
 
 function GroupMessageWatcher({
@@ -203,25 +267,28 @@ function GroupMessageWatcher({
           alertMessage(groupId, view.snapshot, message, open);
         }
         if (view.snapshot === null) return;
+        if (
+          turns !== null &&
+          view.snapshot.tasks === previous.snapshot?.tasks &&
+          view.snapshot.requirements === previous.snapshot.requirements &&
+          view.snapshot.group.ownerMemberId === previous.snapshot.group.ownerMemberId &&
+          view.snapshot.me === previous.snapshot.me
+        )
+          return;
         const current = myTurns(view.snapshot);
-        if (turns !== null && !catchingUp) {
+        if (turns !== null && item?.type === "event" && !catchingUp) {
           for (const turn of current) {
-            if (!turns.has(turn.key)) alertTurn(groupId, view.snapshot, turn, open);
+            if (!turns.has(turnIdentity(turn))) alertTurn(groupId, view.snapshot, turn, open);
           }
         }
-        turns = new Set(current.map((turn) => turn.key));
+        turns = new Set(current.map(turnIdentity));
       },
     });
   }, [groupId]);
   return null;
 }
 
-/**
- * New messages from others: nothing for the group on screen, else a bottom-right toast or a
- * desktop notification as the notification settings allow; one per @ of me, one per run of other
- * messages, one when a task becomes mine to accept or review. Caught-up messages after a
- * reconnect only count as unread.
- */
+/** Live mentions and decisions alert individually. Ordinary chat alerts are opt-in and grouped. */
 export function LanGroupMentionNotifier({
   groupIds,
   onOpen,

@@ -323,9 +323,22 @@ export const makeDispatcher = Effect.fn("LanGroupHost.makeDispatcher")(function*
         if (command.replyTo !== null && !(yield* store.messageExists(groupId, command.replyTo))) {
           return yield* invalid("The message this replies to is not in the group.");
         }
+        if (command.fromMyAi === true && caller.client === "browser") {
+          return yield* invalid("A browser member has no AI of its own to post as.");
+        }
         const attachmentIds = command.attachmentIds ?? [];
         if (command.text === "" && attachmentIds.length === 0) {
           return yield* invalid("A message needs some text or a file.");
+        }
+        const share = command.share;
+        if (share?.kind === "files" && attachmentIds.length === 0) {
+          return yield* invalid("Sharing files needs at least one file.");
+        }
+        if (share?.requirementId !== undefined) {
+          const { requirements } = yield* board.snapshot(groupId);
+          if (!requirements.some((requirement) => requirement.id === share.requirementId)) {
+            return yield* invalid("The requirement this shares to is not in the group.");
+          }
         }
         if (new Set(attachmentIds).size !== attachmentIds.length) {
           return yield* invalid("The same file is attached twice.");
@@ -340,12 +353,13 @@ export const makeDispatcher = Effect.fn("LanGroupHost.makeDispatcher")(function*
             mentioned.has(mentionKey(span.mention)),
         );
         const message = yield* store.bus.postMessage(groupId, {
-          author: { type: "member", memberId },
+          author: { type: command.fromMyAi === true ? "member-ai" : "member", memberId },
           text: command.text,
           mentions,
           replyTo: command.replyTo,
           attachments,
           mentionSpans,
+          ...(share === undefined ? {} : { share }),
         });
         yield* store.bindAttachments(groupId, message.id, attachmentIds);
         // Only people's messages reach the AI, so AI messages never wake an AI.

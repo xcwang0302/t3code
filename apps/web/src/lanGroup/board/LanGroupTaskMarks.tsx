@@ -4,6 +4,7 @@ import type {
   LanGroupJobStage,
   LanGroupMember,
   LanGroupMemberId,
+  LanGroupRollup,
   LanGroupTask,
   LanGroupWaitingOn,
   LanGroupWaitRef,
@@ -17,6 +18,7 @@ import {
   UserRoundIcon,
 } from "lucide-react";
 
+import { useBoardColumnLabels } from "../../components/board/useBoardColumnLabels";
 import { PullRequestGlyph } from "../../components/pullRequest/pullRequestIcons";
 import { cn } from "../../lib/utils";
 import {
@@ -25,6 +27,39 @@ import {
   pullRequestNumber,
   type TaskById,
 } from "./lanGroupBoard.logic";
+
+export function useGroupColumnLabels() {
+  const gt = useGT();
+  return {
+    ...useBoardColumnLabels(),
+    review: gt("To review", { $context: "group board column awaiting acceptance" }),
+  };
+}
+
+export function RequirementProgress({ rollup }: { readonly rollup: LanGroupRollup }) {
+  const gt = useGT();
+  const { total, done, awaitingReview } = rollup;
+  if (total === 0) return null;
+  const delivered = done + awaitingReview;
+  return (
+    <div className="flex flex-col gap-1 py-1">
+      <div className="flex flex-wrap justify-between gap-x-2 text-xs tabular-nums">
+        <span className="font-medium">
+          {gt("{delivered}/{total} delivered", { delivered, total })}
+        </span>
+        {delivered > 0 ? (
+          <span className="text-muted-foreground">
+            {gt("{done}/{total} accepted", { done, total })}
+          </span>
+        ) : null}
+      </div>
+      <div aria-hidden className="flex h-1.5 overflow-hidden rounded-full bg-muted">
+        <span className="bg-success" style={{ width: `${(done / total) * 100}%` }} />
+        <span className="bg-info" style={{ width: `${(awaitingReview / total) * 100}%` }} />
+      </div>
+    </div>
+  );
+}
 
 /** Names who does or reviews something: a person, someone's AI, or the group AI. */
 export function useAssigneeName(members: ReadonlyArray<LanGroupMember>) {

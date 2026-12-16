@@ -232,6 +232,20 @@ export const LanGroupMentionSpan = Schema.Struct({
 });
 export type LanGroupMentionSpan = typeof LanGroupMentionSpan.Type;
 
+export const LAN_GROUP_SHARE_TITLE_MAX_LENGTH = 200;
+
+/**
+ * What a message shares from a member's own T3 Code: a summary, chosen messages, a whole
+ * conversation or files. The text says it for readers; long content and files ride as attachments.
+ * `requirementId` names a requirement of the same group; `files` carries at least one file.
+ */
+export const LanGroupShare = Schema.Struct({
+  kind: Schema.Literals(["summary", "selection", "conversation", "files"]),
+  title: TrimmedNonEmptyString.check(Schema.isMaxLength(LAN_GROUP_SHARE_TITLE_MAX_LENGTH)),
+  requirementId: Schema.optional(LanGroupRequirementId),
+});
+export type LanGroupShare = typeof LanGroupShare.Type;
+
 export const LanGroupMessage = Schema.Struct({
   id: LanGroupMessageId,
   /** The host's event sequence when the message was first written; orders the chat. */
@@ -245,6 +259,7 @@ export const LanGroupMessage = Schema.Struct({
   attachments: Schema.optional(Schema.Array(LanGroupAttachment)),
   /** Where the @s sit in `text`, when the sender's client said. */
   mentionSpans: Schema.optional(Schema.Array(LanGroupMentionSpan)),
+  share: Schema.optional(LanGroupShare),
   createdAt: IsoDateTime,
   updatedAt: IsoDateTime,
 });
@@ -741,6 +756,9 @@ export const LanGroupCommand = Schema.Union([
     /** Files uploaded with `attachment.upload` (purpose `message`) by the sender. */
     attachmentIds: Schema.optional(LanGroupAttachmentIds),
     mentionSpans: Schema.optional(Schema.Array(LanGroupMentionSpan)),
+    share: Schema.optional(LanGroupShare),
+    /** Written by one of the sender's own threads (`lan_group_send_message`): shown as their AI's. */
+    fromMyAi: Schema.optional(Schema.Boolean),
   }),
   Schema.Struct({ type: Schema.Literal("read.mark"), seq: NonNegativeInt }),
   // A pending draft: its requester or the group owner. Confirming again puts nothing new up.

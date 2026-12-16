@@ -90,63 +90,61 @@ export function LanGroupDocLinks({
     ...own.map((link) => ({ link, note: nameOf(link), removable: editable })),
   ];
 
+  if (!editable && rows.length === 0) return null;
   return (
-    <section className="mt-4 flex flex-col gap-1.5">
-      <div className="flex items-center gap-2">
-        <h3 className="flex-1 text-xs font-medium text-muted-foreground">
-          {gt("Documents", { $context: "links to documents a group requirement or task uses" })}
-        </h3>
-        {editable && !adding ? (
-          <Button size="xs" variant="ghost" onClick={() => setAdding(true)}>
-            <PlusIcon />
-            {gt("Add link", { $context: "adds a document link" })}
-          </Button>
-        ) : null}
-      </div>
-      {rows.length === 0 && !adding ? (
-        <p className="text-xs text-muted-foreground">{gt("No documents yet.")}</p>
-      ) : null}
+    <section className="mt-4 flex flex-col items-start gap-1.5">
       {rows.length > 0 ? (
-        <ul className="flex flex-col divide-y divide-border rounded-lg border border-border bg-card">
-          {rows.map(({ link, note, removable }) => (
-            <li key={link.id} className="flex min-w-0 items-center gap-2 px-2.5 py-1.5 text-sm">
-              <FileTextIcon aria-hidden className="size-3.5 shrink-0 text-info-foreground" />
-              <a
-                href={link.url}
-                target="_blank"
-                rel="noreferrer"
-                className="min-w-0 flex-1 truncate outline-none hover:underline focus-visible:underline"
-              >
-                {link.title}
-              </a>
-              {note !== null ? (
-                <span className="shrink-0 text-xs text-muted-foreground">{note}</span>
-              ) : null}
-              {removable ? (
-                <Button
-                  size="icon-xs"
-                  variant="ghost"
-                  disabled={saving}
-                  aria-label={gt("Remove the link “{title}”", { title: link.title })}
-                  onClick={() =>
-                    void run(() =>
-                      sendLanGroupCommand(groupId, {
-                        type: "docLink.remove",
-                        target,
-                        docLinkId: link.id,
-                      }),
-                    )
-                  }
+        <details className="w-full" open={editable}>
+          <summary className="cursor-pointer text-xs font-medium text-muted-foreground hover:text-foreground">
+            {gt("Documents", { $context: "links to documents a group requirement or task uses" })}
+          </summary>
+          <ul className="mt-1.5 flex flex-col divide-y divide-border rounded-lg border border-border bg-card">
+            {rows.map(({ link, note, removable }) => (
+              <li key={link.id} className="flex min-w-0 items-center gap-2 px-2.5 py-1.5 text-sm">
+                <FileTextIcon aria-hidden className="size-3.5 shrink-0 text-info-foreground" />
+                <a
+                  href={link.url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="min-w-0 flex-1 truncate outline-none hover:underline focus-visible:underline"
                 >
-                  <XIcon />
-                </Button>
-              ) : null}
-            </li>
-          ))}
-        </ul>
+                  {link.title}
+                </a>
+                {note !== null ? (
+                  <span className="shrink-0 text-xs text-muted-foreground">{note}</span>
+                ) : null}
+                {removable ? (
+                  <Button
+                    size="icon-xs"
+                    variant="ghost"
+                    disabled={saving}
+                    aria-label={gt("Remove the link “{title}”", { title: link.title })}
+                    onClick={() =>
+                      void run(() =>
+                        sendLanGroupCommand(groupId, {
+                          type: "docLink.remove",
+                          target,
+                          docLinkId: link.id,
+                        }),
+                      )
+                    }
+                  >
+                    <XIcon />
+                  </Button>
+                ) : null}
+              </li>
+            ))}
+          </ul>
+        </details>
+      ) : null}
+      {editable && !adding ? (
+        <Button size="xs" variant="ghost" onClick={() => setAdding(true)}>
+          <PlusIcon />
+          {gt("Add link", { $context: "adds a document link" })}
+        </Button>
       ) : null}
       {editable && adding ? (
-        <form className="flex flex-col gap-1.5" onSubmit={add}>
+        <form className="flex w-full flex-col gap-1.5" onSubmit={add}>
           <Input
             size="sm"
             autoFocus

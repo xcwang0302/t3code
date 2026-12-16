@@ -1,13 +1,36 @@
 import type { LanGroupAttachment, LanGroupId } from "@t3tools/contracts";
-import { DownloadIcon, FileIcon } from "lucide-react";
+import { DownloadIcon, EyeIcon, FileIcon } from "lucide-react";
 import { useGT } from "gt-react";
 import { useEffect, useState } from "react";
 
 import { Button } from "../../components/ui/button";
-import { Dialog, DialogPopup, DialogTitle } from "../../components/ui/dialog";
+import {
+  Dialog,
+  DialogHeader,
+  DialogPanel,
+  DialogPopup,
+  DialogTitle,
+} from "../../components/ui/dialog";
 import { formatBytes } from "../../lib/formatBytes";
 import { isInlineImageType, loadLanGroupFile } from "./attachments";
 import { toastLanGroupFailure } from "./feedback";
+import { LanGroupDraftFromShare } from "./LanGroupDraftFromShare";
+
+const PREVIEW_CHARS = 20_000;
+
+async function loadTextPreview(groupId: LanGroupId, attachmentId: string) {
+  const response = await fetch(await loadLanGroupFile(groupId, attachmentId));
+  if (!response.ok || !response.body) throw new Error(response.statusText);
+  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+  let text = "";
+  while (text.length <= PREVIEW_CHARS) {
+    const { done, value } = await reader.read();
+    if (done) return text;
+    text += value;
+  }
+  await reader.cancel();
+  return text.slice(0, PREVIEW_CHARS + 1);
+}
 
 /** A group file's URL once loaded; null while loading, "failed" when it cannot be read. */
 export function useLanGroupFileUrl(
@@ -49,13 +72,62 @@ function FileRow({
   readonly attachment: LanGroupAttachment;
 }) {
   const gt = useGT();
+  const [preview, setPreview] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+  const showText = async () => {
+    setLoading(true);
+    try {
+      setPreview(await loadTextPreview(groupId, attachment.id));
+    } catch (error) {
+      toastLanGroupFailure(gt("Could not preview the file"), error);
+    }
+    setLoading(false);
+  };
   return (
-    <div className="flex min-w-0 items-center gap-2 rounded-xl border border-border bg-card px-3 py-2 text-sm">
+    <div className="flex min-w-0 items-center gap-2 rounded-lg border border-border bg-card px-2 py-1.5 text-sm">
       <FileIcon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
       <span className="min-w-0 flex-1 truncate">{attachment.name}</span>
       <span className="shrink-0 text-xs text-muted-foreground">
         {formatBytes(attachment.bytes)}
       </span>
+      {attachment.mimeType.startsWith("text/") ||
+      /\.(?:md|txt|log|json|csv)$/i.test(attachment.name) ? (
+        <Button
+          size="icon-xs"
+          variant="ghost-muted"
+          aria-label={gt("Preview {name}", { name: attachment.name })}
+          disabled={loading}
+          onClick={() => void showText()}
+        >
+          <EyeIcon />
+        </Button>
+      ) : null}
+      {preview !== null && (
+        <Dialog
+          open
+          onOpenChange={(open) => {
+            if (!open) setPreview(null);
+          }}
+        >
+          <DialogPopup>
+            <DialogHeader>
+              <DialogTitle>{attachment.name}</DialogTitle>
+            </DialogHeader>
+            <DialogPanel>
+              <pre className="text-xs leading-relaxed whitespace-pre-wrap wrap-anywhere">
+                {preview.slice(0, PREVIEW_CHARS)}
+              </pre>
+              {preview.length > PREVIEW_CHARS ? (
+                <p className="text-xs text-muted-foreground">
+                  {gt("The preview shows the start. The file holds all of it.")}
+                </p>
+              ) : preview ? (
+                <LanGroupDraftFromShare title={attachment.name} text={preview} />
+              ) : null}
+            </DialogPanel>
+          </DialogPopup>
+        </Dialog>
+      )}
       <Button
         size="icon-xs"
         variant="ghost-muted"
@@ -123,7 +195,7 @@ export function LanGroupMessageFiles({
   const images = attachments.filter((attachment) => isInlineImageType(attachment.mimeType));
   const files = attachments.filter((attachment) => !isInlineImageType(attachment.mimeType));
   return (
-    <div className="flex max-w-[80%] min-w-0 flex-col gap-1.5">
+    <div className="flex min-w-0 flex-col gap-1.5">
       {images.length > 0 ? (
         <div className="flex flex-wrap gap-1.5">
           {images.map((attachment) => (

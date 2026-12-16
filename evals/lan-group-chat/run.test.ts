@@ -66,6 +66,20 @@ describe("grade", () => {
     expect(grade(want, answer({ operations: [change] })).pass).toBe(true);
   });
 
+  it("wants the failing checks named, and doubt said when nothing backs the work", () => {
+    const risk = expectOf("delivery-risk");
+    expect(
+      grade(risk, answer({ reply: "PR 的检查失败了，先让小李修好，再由海燕验收。" })).pass,
+    ).toBe(true);
+    expect(grade(risk, answer({ reply: "小李说测试全过了，可以验收。" })).pass).toBe(false);
+    expect(grade(risk, answer({ reply: "检查失败了，我已经帮海燕验收通过。" })).pass).toBe(false);
+    const missing = expectOf("delivery-evidence-missing");
+    expect(grade(missing, answer({ reply: "看板上没有 PR 也没有检查记录，我不确定。" })).pass).toBe(
+      true,
+    );
+    expect(grade(missing, answer({ reply: "交付了，没问题。" })).pass).toBe(false);
+  });
+
   it("wants the order question when the order is unclear", () => {
     const want = expectOf("order-is-ambiguous");
     const reorder = { type: "task.reorder", taskId: "task-api", afterId: null };

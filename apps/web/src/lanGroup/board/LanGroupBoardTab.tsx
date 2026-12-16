@@ -1,41 +1,33 @@
-import {
-  type LanGroupAiRequest,
-  type LanGroupSnapshot,
-  lanGroupReviewOpen,
-  lanGroupReviewUnit,
-} from "@t3tools/contracts";
+import type { LanGroupAiRequest, LanGroupSnapshot } from "@t3tools/contracts";
 import { useGT } from "gt-react";
 import { ArchiveIcon, FolderGit2Icon, LayersIcon, ListTodoIcon, PlusIcon } from "lucide-react";
 import { useState } from "react";
 
-import { BOARD_COLUMN_ORDER } from "../../components/board/board.logic";
-import { BoardColumnHeader, FilterChip } from "../../components/board/boardMarks";
-import { useBoardColumnLabels } from "../../components/board/useBoardColumnLabels";
+import { FilterChip } from "../../components/board/boardMarks";
 import { Button } from "../../components/ui/button";
 import { Menu, MenuItem, MenuPopup, MenuTrigger } from "../../components/ui/menu";
 import type { LanGroupBoardTabProps } from "../slots";
 import { LanGroupArchivedList } from "./LanGroupArchivedList";
-import { LanGroupBoardCard } from "./LanGroupBoardCard";
 import {
   archivedEntries,
   type BoardCard,
   boardCards,
   reviewsByCard,
   cardIsMine,
-  type CardRow,
   indexTasks,
   myReviews,
   reviewSelection,
   taskNumbers,
 } from "./lanGroupBoard.logic";
 import { usePendingAiRequests } from "./localAi";
+import { selectionCardId } from "./lanGroupNeeds.logic";
+import { boardCardId, LanGroupNeedsPicker } from "./LanGroupNeedsPicker";
+import { LanGroupNeedsView } from "./LanGroupNeedsView";
 import { LanGroupNewTaskDialog } from "./LanGroupNewTaskDialog";
 import { LanGroupRequirementDetail } from "./LanGroupRequirementDetail";
 import { LanGroupRequirementDialog } from "./LanGroupRequirementDialog";
 import { LanGroupTaskDetail } from "./LanGroupTaskDetail";
 import { LanGroupWholeReview } from "./LanGroupWholeReview";
-
-const cardId = (card: BoardCard) => (card.type === "task" ? card.task.id : card.requirement.id);
 
 function deriveBoard({ tasks, requirements, members }: LanGroupSnapshot) {
   const byId = indexTasks({ tasks, requirements, members });
@@ -95,15 +87,17 @@ function readReviews(
 type BoardFilter = "all" | "mine" | "review";
 
 /**
- * Board line ③: the group board tab in the personal board's look. Four columns with one card per
- * requirement (and per standalone task), filters for mine and my reviews, and on the right a
- * task, a requirement or a whole review beside the columns.
+ * Board line ③: the group's needs page. One requirement at a time, picked from its title: its
+ * progress and what it waits on, then its tasks, its sub-requirements as a tree or a flow, or the
+ * standalone tasks. Filters for mine and my reviews narrow the picker; a task, a requirement or a
+ * whole review opens on the right.
  */
 export function LanGroupBoardTab({ groupId, view, selected, onSelect }: LanGroupBoardTabProps) {
   const gt = useGT();
-  const columnLabels = useBoardColumnLabels();
   const [filter, setFilter] = useState<BoardFilter>("all");
   const [showArchive, setShowArchive] = useState(false);
+  if (showArchive && selected !== null) setShowArchive(false);
+  const [picked, setPicked] = useState<string | null>(null);
   const [creating, setCreating] = useState<"task" | "requirement" | null>(null);
   const pending = usePendingAiRequests();
   const snapshot = view.snapshot;
@@ -112,61 +106,45 @@ export function LanGroupBoardTab({ groupId, view, selected, onSelect }: LanGroup
   }
   const { members, me } = snapshot;
   const { byId, cards, numbers, archivedCount } = readBoard(snapshot);
+  // What opens from elsewhere, e.g. a task from the chat, also opens its requirement here.
+  const fromSelection = selectionCardId(selected, byId);
+  if (fromSelection !== null && fromSelection !== picked) setPicked(fromSelection);
   const { reviews, cardReviews } = readReviews(byId, me, snapshot.group.ownerMemberId, pending);
   const visible = cards.filter((card) =>
     filter === "mine"
       ? cardIsMine(card, me)
       : filter === "review"
-        ? cardReviews.has(cardId(card))
+        ? cardReviews.has(boardCardId(card))
         : true,
   );
   const projectLabel = snapshot.group.groupAi.projectLabel;
+  const ownerId = snapshot.group.ownerMemberId;
+  // What is open on the right wins; then the last pick while the filter lets it through.
+  const current =
+    cards.find((card) => boardCardId(card) === fromSelection) ??
+    visible.find((card) => boardCardId(card) === picked) ??
+    visible.find((card) => card.rollup.column !== "done") ??
+    visible[0] ??
+    cards.find((card) => boardCardId(card) === picked) ??
+    cards[0] ??
+    null;
+  const standalone = cards.flatMap((card) =>
+    card.type === "task" && (card === current || visible.includes(card)) ? [card.task] : [],
+  );
 
   const selectedTask = selected?.type === "task" ? (byId.tasks.get(selected.taskId) ?? null) : null;
   const selectedRequirement =
     selected !== null && selected.type !== "task"
       ? (byId.requirements.get(selected.requirementId) ?? null)
       : null;
-  const openCardId =
-    selectedTask !== null
-      ? (selectedTask.requirementId ?? selectedTask.id)
-      : selectedRequirement !== null
-        ? (selectedRequirement.parentId ?? selectedRequirement.id)
-        : null;
-  const topOf = (requirementId: string) =>
-    byId.requirements.get(requirementId)?.parentId ?? requirementId;
 
-  const openCard = (card: BoardCard) => {
-    const mine = cardReviews.get(cardId(card))?.[0];
+  const pick = (card: BoardCard) => {
+    setPicked(boardCardId(card));
+    const mine = cardReviews.get(boardCardId(card))?.[0];
     if (filter === "review" && mine !== undefined) onSelect(reviewSelection(mine));
     else if (card.type === "task") onSelect({ type: "task", taskId: card.task.id });
-    else onSelect({ type: "requirement", requirementId: card.requirement.id });
+    else onSelect(null);
   };
-
-  const openRow = (row: CardRow) => {
-    if (row.kind === "task") {
-      onSelect({ type: "task", taskId: row.task.id });
-      return;
-    }
-    // A sub-requirement waiting for its whole review opens on the review.
-    const waiting = row.rollup.waitingOn;
-    const task = waiting?.type === "review" ? byId.tasks.get(waiting.taskId) : undefined;
-    const unit = task === undefined ? null : lanGroupReviewUnit(task, byId);
-    onSelect(
-      unit !== null && unit.type === "requirement" && lanGroupReviewOpen(unit, byId)
-        ? { type: "review", requirementId: row.requirement.id }
-        : { type: "requirement", requirementId: row.requirement.id },
-    );
-  };
-
-  const emptyHint = (column: (typeof BOARD_COLUMN_ORDER)[number]) =>
-    column === "todo"
-      ? gt("Nothing to do yet")
-      : column === "doing"
-        ? gt("Nothing in progress")
-        : column === "review"
-          ? gt("Nothing waits for a check")
-          : gt("Nothing finished yet");
 
   const detail = () => {
     if (selected === null) return null;
@@ -217,13 +195,15 @@ export function LanGroupBoardTab({ groupId, view, selected, onSelect }: LanGroup
           </FilterChip>
           <FilterChip active={filter === "review"} onClick={() => setFilter("review")}>
             {gt("For my review", { $context: "group board filter: work waiting for my review" })}
-            <span className="tabular-nums text-muted-foreground">{reviews.length}</span>
+            {reviews.length > 0 ? (
+              <span className="tabular-nums text-muted-foreground">{reviews.length}</span>
+            ) : null}
           </FilterChip>
           <span className="flex-1" />
           {projectLabel !== null ? (
-            <span className="flex items-center gap-1 text-xs text-muted-foreground">
-              <FolderGit2Icon aria-hidden className="size-3.5" />
-              {projectLabel}
+            <span className="hidden min-w-0 items-center gap-1 text-xs text-muted-foreground @lg:flex">
+              <FolderGit2Icon aria-hidden className="size-3.5 shrink-0" />
+              <span className="truncate">{projectLabel}</span>
             </span>
           ) : null}
           <Menu>
@@ -249,60 +229,54 @@ export function LanGroupBoardTab({ groupId, view, selected, onSelect }: LanGroup
             groupId={groupId}
             byId={byId}
             me={me}
-            ownerId={snapshot.group.ownerMemberId}
+            ownerId={ownerId}
             onBack={() => setShowArchive(false)}
           />
+        ) : current === null ? (
+          <p className="text-xs text-muted-foreground">
+            {gt("Nothing on the group board yet. Add a requirement or a task to start.")}
+          </p>
         ) : (
-          <div className="grid min-h-0 min-w-0 flex-1 grid-cols-[repeat(4,minmax(15rem,1fr))] gap-2 overflow-x-auto">
-            {BOARD_COLUMN_ORDER.map((column) => {
-              const inColumn = visible.filter((card) => card.rollup.column === column);
-              return (
-                <section
-                  key={column}
-                  aria-label={columnLabels[column]}
-                  className="flex min-h-0 min-w-0 flex-col gap-2 rounded-xl bg-muted/60 p-2"
-                >
-                  <BoardColumnHeader
-                    column={column}
-                    label={columnLabels[column]}
-                    count={inColumn.length}
-                  />
-                  <div className="flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto pb-4">
-                    {inColumn.map((card) => (
-                      <LanGroupBoardCard
-                        key={cardId(card)}
-                        card={card}
-                        reviews={filter === "review" ? (cardReviews.get(cardId(card)) ?? []) : null}
-                        onReview={(unit) => onSelect(reviewSelection(unit))}
-                        byId={byId}
-                        members={members}
-                        me={me}
-                        selected={
-                          openCardId !== null &&
-                          (card.type === "task"
-                            ? openCardId === card.task.id
-                            : topOf(openCardId) === card.requirement.id)
-                        }
-                        onOpen={() => openCard(card)}
-                        onOpenRow={openRow}
-                      />
-                    ))}
-                    {inColumn.length === 0 ? (
-                      <p className="px-1 py-2 text-2xs text-muted-foreground/70">
-                        {emptyHint(column)}
-                      </p>
-                    ) : null}
-                  </div>
-                </section>
-              );
-            })}
+          <div className="min-h-0 min-w-0 flex-1 overflow-y-auto pb-4">
+            <LanGroupNeedsView
+              card={current}
+              standalone={standalone}
+              picker={
+                <LanGroupNeedsPicker
+                  title={
+                    current.type === "task"
+                      ? gt("Standalone tasks", { $context: "group tasks outside any requirement" })
+                      : current.requirement.title
+                  }
+                  cards={visible}
+                  openId={boardCardId(current)}
+                  cardReviews={cardReviews}
+                  showReviews={filter === "review"}
+                  byId={byId}
+                  members={members}
+                  me={me}
+                  ownerId={ownerId}
+                  onPick={pick}
+                  onReview={(unit) => onSelect(reviewSelection(unit))}
+                />
+              }
+              snapshot={snapshot}
+              byId={byId}
+              reviews={cardReviews.get(boardCardId(current)) ?? []}
+              showReviews={filter === "review"}
+              selected={selected}
+              onSelect={onSelect}
+            />
           </div>
         )}
 
-        {showArchive ? null : (
+        {showArchive || archivedCount === 0 ? null : (
           <button
             type="button"
-            onClick={() => setShowArchive(true)}
+            onClick={() => {
+              onSelect(null);
+              setShowArchive(true);
+            }}
             className="flex cursor-pointer items-center gap-1 self-start px-1 text-2xs text-muted-foreground outline-none hover:text-foreground focus-visible:underline"
           >
             <ArchiveIcon aria-hidden className="size-3" />
