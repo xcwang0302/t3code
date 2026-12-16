@@ -11,6 +11,8 @@ import {
   type LanGroupJob,
   LanGroupMemberId,
   LanGroupRequestId,
+  type LanGroupRequirement,
+  LanGroupRequirementId,
   type LanGroupStreamItem,
   type LanGroupTask,
   LanGroupTaskId,
@@ -525,6 +527,23 @@ it.live("a desktop member joins over the pinned TLS port and messages flow both 
         role: "member",
         connection: "connected",
       });
+
+      // A conclusion one of the member's threads posts shows as the member's AI.
+      yield* send(member, groupId, {
+        type: "message.send",
+        text: "Conclusion: ship the export first",
+        mentions: [],
+        replyTo: null,
+        fromMyAi: true,
+      });
+      const conclusion = yield* waitFor(
+        hostItems,
+        "the member AI's conclusion on the host",
+        messageWith("Conclusion: ship the export first"),
+      );
+      const memberId = LanGroupMemberId.make((yield* memberCredential(member, groupId)).member_id);
+      assert(conclusion.type === "event" && conclusion.envelope.event.type === "message.upserted");
+      expect(conclusion.envelope.event.message.author).toEqual({ type: "member-ai", memberId });
     }),
   ),
 );
@@ -849,6 +868,21 @@ it.live("a browser join sets a strict session cookie, and writes need the group'
         }),
       });
       expect(presence.status).toBe(403);
+      const asAi = yield* raw(`${origin}${LAN_GROUP_HOST_PREFIX}/command`, {
+        method: "POST",
+        headers: { cookie, origin, "content-type": "application/json" },
+        body: toJson({
+          requestId: "b5",
+          command: {
+            type: "message.send",
+            text: "as an AI",
+            mentions: [],
+            replyTo: null,
+            fromMyAi: true,
+          },
+        }),
+      });
+      expect(asAi.status).toBe(400);
     }),
   ),
 );
@@ -1899,5 +1933,88 @@ it.live("chat uploads keep to the size limits, and files left unsent go after a 
       `;
       expect(left).toEqual([]);
     }),
+  ),
+);
+
+const REQUIREMENT_ID = LanGroupRequirementId.make("req-export");
+/** A board with one requirement, the only thing the host reads of it for a share. */
+const layerBoardWithRequirement = Layer.mock(LanGroupBoard)({
+  snapshot: (groupId) =>
+    Effect.succeed({
+      requirements: [
+        {
+          id: REQUIREMENT_ID,
+          groupId,
+          parentId: null,
+          title: "Export",
+          details: "",
+          requestedBy: LanGroupMemberId.make("someone"),
+          ownerId: LanGroupMemberId.make("someone"),
+          defaultAssignee: null,
+          reviewer: { type: "group-ai" },
+          waitsOn: [],
+          order: 0,
+          docLinks: [],
+          reviewRound: 0,
+          reviewProgress: null,
+          draftId: null,
+          sourceMessageId: null,
+          archivedAt: null,
+          createdAt: "2026-12-16T00:00:00.000Z",
+          updatedAt: "2026-12-16T00:00:00.000Z",
+        } satisfies LanGroupRequirement,
+      ],
+      tasks: [],
+      drafts: [],
+    }),
+  readyAiTasks: () => Effect.succeed([]),
+});
+
+it.live("a share goes out with its message, stays with it and checks its requirement", () =>
+  withNodes(
+    ({ host, member, groupId, invite }) =>
+      Effect.gen(function* () {
+        yield* joinMember(member, invite);
+        const memberItems = yield* collect(member.client.subscribe({ groupId }));
+        yield* waitFor(
+          memberItems,
+          "connected",
+          (item) => item.type === "connection" && item.state === "connected",
+        );
+        const base = { type: "message.send" as const, mentions: [], replyTo: null };
+        const share = {
+          kind: "summary" as const,
+          title: "Export plan",
+          requirementId: REQUIREMENT_ID,
+        };
+        yield* send(member, groupId, { ...base, text: "We ship CSV first.", share });
+        const live = yield* waitFor(
+          memberItems,
+          "the shared message",
+          messageWith("We ship CSV first."),
+        );
+        assert(live.type === "event" && live.envelope.event.type === "message.upserted");
+        expect(live.envelope.event.message.share).toEqual(share);
+
+        // Read back from the store, as a new snapshot and after a restart would.
+        const view = yield* host.store.view(groupId, yield* host.bus.ownerMemberId(groupId));
+        const stored = view.messages.find((message) => message.text === "We ship CSV first.");
+        expect(stored?.share).toEqual(share);
+        expect(view.messages.find((message) => message.share === undefined)).toBeDefined();
+
+        const elsewhere = yield* send(member, groupId, {
+          ...base,
+          text: "Wrong place",
+          share: { ...share, requirementId: LanGroupRequirementId.make("req-other-group") },
+        }).pipe(Effect.flip);
+        expect(elsewhere.code).toBe("invalid");
+        const noFiles = yield* send(member, groupId, {
+          ...base,
+          text: "Files",
+          share: { kind: "files", title: "Logs" },
+        }).pipe(Effect.flip);
+        expect(noFiles.code).toBe("invalid");
+      }),
+    { host: { board: layerBoardWithRequirement } },
   ),
 );

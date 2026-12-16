@@ -14,20 +14,15 @@ import { useGT } from "gt-react";
 import {
   ChevronRightIcon,
   ClipboardCheckIcon,
-  ImageIcon,
   ListTodoIcon,
   MessageSquareIcon,
   XIcon,
 } from "lucide-react";
 import type { ReactNode } from "react";
 
-import {
-  BOARD_COLUMN_DOT,
-  useBoardColumnLabels,
-} from "../../components/board/useBoardColumnLabels";
+import { BOARD_COLUMN_DOT } from "../../components/board/useBoardColumnLabels";
 import { Button } from "../../components/ui/button";
 import { cn } from "../../lib/utils";
-import { LanGroupMessageFiles } from "../shell/LanGroupFiles";
 import type { LanGroupBoardSelection } from "../slots";
 import {
   assigneeView,
@@ -37,16 +32,10 @@ import {
   nextStep,
   type TaskById,
 } from "./lanGroupBoard.logic";
+import { LanGroupDelivery } from "./LanGroupDelivery";
 import { LanGroupDocLinks } from "./LanGroupDocLinks";
 import { LanGroupTaskActions } from "./LanGroupTaskActions";
-import {
-  AssigneeLabel,
-  ChecksMark,
-  NextStepNote,
-  OriginNote,
-  PullRequestLink,
-  StageChip,
-} from "./LanGroupTaskMarks";
+import { AssigneeLabel, NextStepNote, OriginNote, useGroupColumnLabels } from "./LanGroupTaskMarks";
 
 interface DetailContext {
   readonly byId: TaskById;
@@ -74,7 +63,7 @@ export function LanGroupTaskDetail({
   readonly onSelect: (selection: LanGroupBoardSelection | null) => void;
 }) {
   const gt = useGT();
-  const columnLabels = useBoardColumnLabels();
+  const columnLabels = useGroupColumnLabels();
   const { byId, numbers, members, me } = context;
   const number = numbers.get(task.id) ?? 0;
   const waits =
@@ -217,9 +206,11 @@ export function LanGroupTaskDetail({
           </Section>
         ) : null}
 
-        {isAiWork(task) ? <AiWork groupId={groupId} task={task} /> : null}
+        {isAiWork(task) || task.column === "review" ? (
+          <LanGroupDelivery groupId={groupId} task={task} />
+        ) : null}
 
-        {task.acceptanceCriteria.length > 0 ? (
+        {task.column !== "review" && task.acceptanceCriteria.length > 0 ? (
           <Section title={gt("Done when")}>
             <ul className="list-disc pl-5 text-sm leading-6">
               {task.acceptanceCriteria.map((criterion) => (
@@ -290,49 +281,5 @@ function SourceMessage({
         </span>
       </span>
     </blockquote>
-  );
-}
-
-/** What an AI did in its current round: stage, summary, pull request, checks, screenshots. */
-function AiWork({ groupId, task }: { readonly groupId: LanGroupId; readonly task: LanGroupTask }) {
-  const gt = useGT();
-  const progress = task.progress;
-  if (!isAiWork(task)) return null;
-  return (
-    <section className="mt-4 flex flex-col gap-1.5">
-      <h3 className="text-xs font-medium text-muted-foreground">{gt("What the AI did")}</h3>
-      {progress === null ? (
-        <p className="text-xs text-muted-foreground">{gt("The AI has not started yet.")}</p>
-      ) : (
-        <>
-          <span className="flex flex-wrap items-center gap-1.5 text-xs">
-            <StageChip stage={progress.stage} />
-            {progress.branch !== null ? (
-              <code className="truncate rounded bg-secondary px-1 text-2xs text-muted-foreground">
-                {progress.branch}
-              </code>
-            ) : null}
-          </span>
-          {progress.summary !== null ? (
-            <p className="text-sm leading-6 whitespace-pre-wrap">{progress.summary}</p>
-          ) : null}
-          {progress.prUrl !== null ? (
-            <PullRequestLink url={progress.prUrl} title={progress.prTitle} className="text-xs" />
-          ) : null}
-          <span className="text-xs">
-            <ChecksMark checks={progress.checks} withLabel />
-          </span>
-          {progress.screenshots.length > 0 ? (
-            <div className="flex flex-col gap-1.5">
-              <span className="flex items-center gap-1 text-xs text-muted-foreground">
-                <ImageIcon aria-hidden className="size-3.5" />
-                {gt("Screenshots")}
-              </span>
-              <LanGroupMessageFiles groupId={groupId} attachments={progress.screenshots} />
-            </div>
-          ) : null}
-        </>
-      )}
-    </section>
   );
 }

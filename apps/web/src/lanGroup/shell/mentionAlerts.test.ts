@@ -6,6 +6,7 @@ import type {
   LanGroupMessageId,
   LanGroupSnapshot,
   LanGroupStreamItem,
+  LanGroupTaskId,
 } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
@@ -13,7 +14,7 @@ import { m } from "../../i18n/messages";
 import { type LanGroupViewState } from "../client/reduce";
 import {
   addToBurst,
-  clearMessageFocus,
+  clearGroupFocus,
   holdViewedGroup,
   isCatchingUp,
   isViewingGroup,
@@ -21,9 +22,10 @@ import {
   newMessageFromOther,
   nextLiveSince,
   planMessageAlert,
-  readMessageFocus,
+  readGroupFocus,
+  requestBoardFocus,
   requestMessageFocus,
-  subscribeMessageFocus,
+  subscribeGroupFocus,
 } from "./mentionAlerts";
 
 const me = "me" as LanGroupMemberId;
@@ -216,17 +218,41 @@ describe("planMessageAlert", () => {
 });
 
 describe("message focus requests", () => {
+  it("keeps only the latest destination across board and chat clicks", () => {
+    const group = "g" as LanGroupId;
+    const selection = { type: "task" as const, taskId: "t" as LanGroupTaskId };
+    const seen: Array<string | null> = [];
+    const stop = subscribeGroupFocus(() => {
+      const req = readGroupFocus();
+      seen.push(req && "selection" in req ? req.groupId : null);
+    });
+    requestBoardFocus(group, selection);
+    const first = readGroupFocus()!;
+    requestMessageFocus(group, "m1" as LanGroupMessageId);
+    expect(readGroupFocus()).toMatchObject({ messageId: "m1" });
+    requestBoardFocus(group, selection);
+    clearGroupFocus(first.token);
+    expect(readGroupFocus()).toMatchObject({ groupId: group, selection });
+    clearGroupFocus(readGroupFocus()!.token);
+    stop();
+    expect(readGroupFocus()).toBeNull();
+    expect(seen).toEqual([group, null, group, null]);
+  });
+
   it("hands the newest request to the page once, and forgets it when handled", () => {
     const seen: Array<string | null> = [];
-    const stop = subscribeMessageFocus(() => seen.push(readMessageFocus()?.messageId ?? null));
+    const stop = subscribeGroupFocus(() => {
+      const req = readGroupFocus();
+      seen.push(req && "messageId" in req ? req.messageId : null);
+    });
     requestMessageFocus("g" as LanGroupId, "m1" as LanGroupMessageId);
     requestMessageFocus("g" as LanGroupId, "m2" as LanGroupMessageId);
-    const request = readMessageFocus()!;
-    expect(request.messageId).toBe("m2");
-    clearMessageFocus(request.token - 1);
-    expect(readMessageFocus()?.messageId).toBe("m2");
-    clearMessageFocus(request.token);
-    expect(readMessageFocus()).toBeNull();
+    const request = readGroupFocus()!;
+    expect(request).toMatchObject({ messageId: "m2" });
+    clearGroupFocus(request.token - 1);
+    expect(readGroupFocus()).toMatchObject({ messageId: "m2" });
+    clearGroupFocus(request.token);
+    expect(readGroupFocus()).toBeNull();
     stop();
     expect(seen).toEqual(["m1", "m2", null]);
   });

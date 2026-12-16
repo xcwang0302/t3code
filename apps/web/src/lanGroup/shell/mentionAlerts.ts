@@ -10,6 +10,7 @@ import { msg } from "gt-react";
 import type { MessageResolver } from "../../i18n/messages";
 import { hasDesktopNotifications, hasNotificationSound } from "../../threadNotifications";
 import type { LanGroupViewState } from "../client/reduce";
+import type { LanGroupBoardSelection } from "../slots";
 
 /**
  * A message newly written by someone else and not yet read, from the item about to be applied
@@ -146,18 +147,16 @@ export function messageSnippet(message: LanGroupMessage, resolve: MessageResolve
   }
 }
 
-/** A message to bring into view in its group's chat, e.g. from a clicked notification. */
-export interface MessageFocusRequest {
+export type GroupFocusRequest = {
   readonly groupId: LanGroupId;
-  readonly messageId: LanGroupMessageId;
   readonly token: number;
-}
+} & ({ readonly messageId: LanGroupMessageId } | { readonly selection: LanGroupBoardSelection });
 
-let focusRequest: MessageFocusRequest | null = null;
+let focusRequest: GroupFocusRequest | null = null;
 let nextFocusToken = 1;
 const focusListeners = new Set<() => void>();
 
-const publishFocus = (next: MessageFocusRequest | null) => {
+const publishFocus = (next: GroupFocusRequest | null) => {
   focusRequest = next;
   for (const listener of focusListeners) listener();
 };
@@ -166,24 +165,28 @@ export function requestMessageFocus(groupId: LanGroupId, messageId: LanGroupMess
   publishFocus({ groupId, messageId, token: nextFocusToken++ });
 }
 
-export function readMessageFocus(): MessageFocusRequest | null {
+export function requestBoardFocus(groupId: LanGroupId, selection: LanGroupBoardSelection): void {
+  publishFocus({ groupId, selection, token: nextFocusToken++ });
+}
+
+export function readGroupFocus(): GroupFocusRequest | null {
   return focusRequest;
 }
 
-export function subscribeMessageFocus(listener: () => void): () => void {
+export function subscribeGroupFocus(listener: () => void): () => void {
   focusListeners.add(listener);
   return () => focusListeners.delete(listener);
 }
 
 /** The page took the request; a newer one stays. */
-export function clearMessageFocus(token: number): void {
+export function clearGroupFocus(token: number): void {
   if (focusRequest?.token === token) publishFocus(null);
 }
 
 // How many screens of each group are mounted, e.g. the same group open in two places.
 const viewedGroups = new Map<LanGroupId, number>();
 
-/** The group page on screen (any tab) holds this while mounted, so its messages raise no alert. */
+/** The group's discussion holds this while on screen, so its messages raise no alert. */
 export function holdViewedGroup(groupId: LanGroupId): () => void {
   viewedGroups.set(groupId, (viewedGroups.get(groupId) ?? 0) + 1);
   let held = true;

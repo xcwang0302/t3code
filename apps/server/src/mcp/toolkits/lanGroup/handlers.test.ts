@@ -1,4 +1,5 @@
 import * as PlatformCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import {
   EnvironmentId,
@@ -11,17 +12,24 @@ import {
   type LanGroupId,
   type LanGroupJob,
   type LanGroupMemberId,
+  type LanGroupMessageId,
   type LanGroupSnapshot,
   type LanGroupTaskChangeId,
   type LanGroupTaskId,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
+// @effect-diagnostics-next-line nodeBuiltinImport:off - FileSystem.symlink cannot select a Windows junction.
+import * as NodeFSP from "node:fs/promises";
 
 import { jobThreadId, LanGroupJobThreads } from "../../../lanGroup/ai/jobThreads.ts";
 import { LanGroupClient } from "../../../lanGroup/ports/LanGroupClient.ts";
 import { LanGroupUplink } from "../../../lanGroup/ports/LanGroupUplink.ts";
+import * as ServerConfig from "../../../config.ts";
+import * as ProjectService from "../../../project/ProjectService.ts";
 import * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
@@ -73,18 +81,79 @@ interface VerdictParams {
   readonly reason?: string;
 }
 
+interface ReadParams {
+  readonly group?: string;
+  readonly limit?: number;
+}
+
+interface SendParams {
+  readonly group?: string;
+  readonly title: string;
+  readonly text: string;
+  readonly files?: ReadonlyArray<string>;
+  readonly requirement?: string;
+}
+
+const DESIGN = "group-design" as LanGroupId;
+const TWO_GROUPS = [
+  { groupId: GROUP, name: "导出改造小组" },
+  { groupId: DESIGN, name: "设计组" },
+];
+
 const run = (
   threadId: ThreadId,
-  options: { readonly failFirst?: boolean; readonly job?: LanGroupJob } = {},
+  options: {
+    readonly failFirst?: boolean;
+    readonly job?: LanGroupJob;
+    readonly groups?: ReadonlyArray<{ readonly groupId: LanGroupId; readonly name: string }>;
+    readonly linked?: boolean;
+    readonly runtimeMode?: "full-access" | "approval-required";
+    readonly worktreePath?: string;
+  } = {},
 ) => {
   const sent: Array<LanGroupCommand> = [];
+  const requests: Array<string> = [];
+  const sentTo: Array<LanGroupId> = [];
   let failNext = options.failFirst === true;
+  const message = (seq: number, author: object, text: string, extra: object = {}) => ({
+    id: `message-${seq}`,
+    seq,
+    author,
+    text,
+    mentions: [],
+    replyTo: null,
+    card: null,
+    createdAt: `2026-12-04T01:0${seq}:00.000Z`,
+    updatedAt: `2026-12-04T01:0${seq}:00.000Z`,
+    ...extra,
+  });
   const snapshot = {
+    group: { id: GROUP, name: "导出改造小组" },
     members: [
       { id: LISI, name: "李四", ai: { status: "idle" } },
       { id: "member-xiaowang", name: "小王", ai: null },
     ],
+    messages: [
+      message(1, { type: "member", memberId: LISI }, "导出要支持 CSV"),
+      message(2, { type: "group-ai" }, "好的，我来拆任务", { replyTo: "message-1" }),
+      message(3, { type: "member-ai", memberId: LISI }, "日志见附件", {
+        attachments: [{ id: "file-1", name: "导出.log", mimeType: "text/plain", bytes: 10 }],
+        share: { kind: "files", title: "导出日志", requirementId: "req-export" },
+      }),
+    ],
+    requirements: [
+      { id: "req-export", title: "导出改造", archivedAt: null },
+      { id: "req-import", title: "导入", archivedAt: null },
+      { id: "req-import-old", title: "导入", archivedAt: "2026-12-01T00:00:00.000Z" },
+    ],
   } as unknown as LanGroupSnapshot;
+  const groups = (options.groups ?? [{ groupId: GROUP, name: "导出改造小组" }]).map((group) => ({
+    ...group,
+    role: "member",
+    connection: "connected",
+    unread: 0,
+    mentions: 0,
+  }));
   const layerDependencies = Layer.mergeAll(
     Layer.succeed(McpInvocationContext.McpInvocationContext, {
       environmentId: EnvironmentId.make("environment:lan"),
@@ -99,17 +168,43 @@ const run = (
       issuedAt: 0,
     }),
     Layer.mock(ThreadManagement.ThreadManagementService)({
-      getThreadShell: () => Effect.succeed(liveThreadShell(threadId)),
+      getThreadShell: () =>
+        Effect.succeed({
+          ...liveThreadShell(threadId, { runtimeMode: options.runtimeMode ?? "full-access" }),
+          worktreePath: options.worktreePath ?? null,
+          ...(options.linked === true
+            ? {
+                linkOrigin: { sessionId: "peer-session", label: "Laptop", access: "auto" as const },
+              }
+            : {}),
+        }),
     }),
+    Layer.mock(ProjectService.ProjectService)({ getById: () => Effect.succeedNone }),
     Layer.mock(LanGroupJobThreads)({
       runningJob: (id) => Effect.succeed(id === JOB_THREAD ? (options.job ?? JOB) : null),
     }),
     Layer.mock(LanGroupClient)({
+      command: ({ groupId, command, requestId }) => {
+        sent.push(command);
+        sentTo.push(groupId);
+        requests.push(requestId);
+        if (failNext) {
+          failNext = false;
+          return Effect.fail(new LanGroupError({ message: "unreachable", code: "unreachable" }));
+        }
+        return Effect.succeed(
+          command.type === "attachment.upload"
+            ? { attachmentId: `upload-${sent.length}` as LanGroupAttachmentId }
+            : { messageId: "message-new" as LanGroupMessageId },
+        );
+      },
       subscribe: () => Stream.make({ type: "snapshot" as const, snapshot }),
+      list: () => Stream.make({ groups, pendingAiRequests: 0 } as never),
     }),
     Layer.mock(LanGroupUplink)({
-      send: (_groupId, command) => {
+      send: (groupId, command) => {
         sent.push(command);
+        sentTo.push(groupId);
         if (failNext) {
           failNext = false;
           return Effect.fail(new LanGroupError({ message: "unreachable", code: "unreachable" }));
@@ -122,16 +217,22 @@ const run = (
       },
     }),
     PlatformCrypto.layer,
+    ServerConfig.layerTest(process.cwd(), { prefix: "t3-lan-mcp-" }).pipe(
+      Layer.provide(NodeServices.layer),
+    ),
+    NodeServices.layer,
   );
   const layer = McpToolAccess.HandlersLayer.layer(LanGroupHandlers.layer).pipe(
     Layer.provideMerge(layerDependencies),
   );
   const call = (
-    params: DelegateParams | ProposeParams | VerdictParams,
+    params: DelegateParams | ProposeParams | VerdictParams | ReadParams | SendParams,
     tool:
       | "lan_group_delegate"
       | "lan_group_propose_task_change"
-      | "lan_group_review_verdict" = "lan_group_delegate",
+      | "lan_group_review_verdict"
+      | "lan_group_read_messages"
+      | "lan_group_send_message" = "lan_group_delegate",
   ) =>
     Effect.gen(function* () {
       const toolkit = yield* LanGroupToolkit;
@@ -141,7 +242,7 @@ const run = (
         Effect.map((parts): unknown => parts.at(-1)?.result),
       );
     }).pipe(Effect.provide(layer), Effect.orDie);
-  return { sent, call };
+  return { sent, sentTo, requests, call };
 };
 
 it.effect("refuses to hand out work from a thread that is not working on a group task", () => {
@@ -286,4 +387,231 @@ it.effect("gives a review's verdict only from a thread reviewing, with a reason 
       { type: "job.review", jobId: JOB.id, verdict: "pass", reason: "" },
     ]);
   }),
+);
+
+it.effect("reads a group's chat from any thread, as the group shows it", () =>
+  Effect.gen(function* () {
+    const other = ThreadId.make("thread:someone-else");
+    const { call } = run(other);
+    expect(yield* call({}, "lan_group_read_messages")).toEqual({
+      group: { id: GROUP, name: "导出改造小组" },
+      messages: [
+        {
+          id: "message-1",
+          seq: 1,
+          author: "李四",
+          text: "导出要支持 CSV",
+          createdAt: "2026-12-04T01:01:00.000Z",
+        },
+        {
+          id: "message-2",
+          seq: 2,
+          author: "Group AI",
+          text: "好的，我来拆任务",
+          replyTo: "message-1",
+          createdAt: "2026-12-04T01:02:00.000Z",
+        },
+        {
+          id: "message-3",
+          seq: 3,
+          author: "李四's AI",
+          text: "日志见附件",
+          files: ["导出.log"],
+          shared: { kind: "files", title: "导出日志" },
+          createdAt: "2026-12-04T01:03:00.000Z",
+        },
+      ],
+    });
+    expect(yield* call({ limit: 1 }, "lan_group_read_messages")).toMatchObject({
+      messages: [{ id: "message-3" }],
+    });
+
+    // With several groups, a thread names one.
+    const several = run(other, { groups: TWO_GROUPS });
+    expect(yield* several.call({}, "lan_group_read_messages")).toMatchObject({
+      code: "invalid_request",
+    });
+    expect(yield* several.call({ group: "导出改造小组" }, "lan_group_read_messages")).toMatchObject(
+      { group: { id: GROUP } },
+    );
+    expect(yield* several.call({ group: "没有这个群" }, "lan_group_read_messages")).toMatchObject({
+      code: "invalid_request",
+    });
+    // A group task's thread reads its own group, and no other.
+    const job = run(JOB_THREAD, { groups: TWO_GROUPS });
+    expect(yield* job.call({}, "lan_group_read_messages")).toMatchObject({ group: { id: GROUP } });
+    expect(yield* job.call({ group: "设计组" }, "lan_group_read_messages")).toMatchObject({
+      code: "invalid_request",
+    });
+  }),
+);
+
+const sendWith = (
+  threadId: ThreadId,
+  params: SendParams,
+  options: Parameters<typeof run>[1] = {},
+) => {
+  const session = run(threadId, { groups: TWO_GROUPS, ...options });
+  return session
+    .call(params, "lan_group_send_message")
+    .pipe(Effect.map((result) => ({ result, sent: session.sent, sentTo: session.sentTo })));
+};
+const ELSEWHERE = ThreadId.make("thread:someone-else");
+
+it.effect("never treats a finished group job as a personal thread", () =>
+  Effect.gen(function* () {
+    const { call, sent } = run(jobThreadId(lanGroupJobId("old-task" as LanGroupTaskId, 1)));
+    expect(yield* call({}, "lan_group_read_messages")).toMatchObject({ code: "invalid_request" });
+    expect(yield* call({ title: "Update", text: "Ready" }, "lan_group_send_message")).toMatchObject(
+      { code: "invalid_request" },
+    );
+    expect(sent).toEqual([]);
+  }),
+);
+
+it.effect("keeps a share's request id after a lost reply but not after success", () =>
+  Effect.gen(function* () {
+    const { call, requests } = run(ELSEWHERE, { failFirst: true });
+    const post = () => call({ title: "Update", text: "Ready" }, "lan_group_send_message");
+    yield* post();
+    yield* post();
+    yield* post();
+    expect(requests).toHaveLength(3);
+    expect(requests[0]).toBe(requests[1]);
+    expect(requests[2]).not.toBe(requests[1]);
+  }),
+);
+
+it.effect("posts a thread's conclusion as its owner's AI to the group it names or works in", () =>
+  Effect.gen(function* () {
+    const conclusion = { title: "导出方案", text: "结论：先改导出" };
+    // Two groups and none named: nothing goes out, and the groups are listed.
+    const unnamed = yield* sendWith(ELSEWHERE, conclusion);
+    expect(unnamed.result).toMatchObject({ code: "invalid_request" });
+    expect(JSON.stringify(unnamed.result)).toContain("设计组");
+    expect(unnamed.sent).toEqual([]);
+
+    const named = yield* sendWith(ELSEWHERE, { ...conclusion, group: "设计组" });
+    expect(named.result).toEqual({ messageId: "message-new" });
+    expect(named.sentTo).toEqual([DESIGN]);
+    expect(named.sent).toEqual([
+      {
+        type: "message.send",
+        text: "结论：先改导出",
+        mentions: [],
+        replyTo: null,
+        share: { kind: "summary", title: "导出方案" },
+        fromMyAi: true,
+      },
+    ]);
+
+    // A member AI's task thread posts to its own group, and to no other.
+    const mine: LanGroupJob = { ...JOB, ai: { type: "member-ai", memberId: LISI } };
+    expect((yield* sendWith(JOB_THREAD, conclusion, { job: mine })).sentTo).toEqual([GROUP]);
+    const across = yield* sendWith(JOB_THREAD, { ...conclusion, group: "设计组" }, { job: mine });
+    expect(across.result).toMatchObject({ code: "invalid_request" });
+    expect(across.sent).toEqual([]);
+    // The group AI's task thread would post as the owner's AI, so it does not post at all.
+    expect((yield* sendWith(JOB_THREAD, conclusion)).sent).toEqual([]);
+    // Work started through a link below full access may not speak for this machine.
+    const linked = yield* sendWith(ELSEWHERE, { ...conclusion, group: "设计组" }, { linked: true });
+    expect(linked.result).toMatchObject({ code: "capability_denied" });
+    expect(linked.sent).toEqual([]);
+    expect((yield* sendWith(ELSEWHERE, { ...conclusion, group: "没有的群" })).result).toMatchObject(
+      { code: "invalid_request" },
+    );
+  }),
+);
+
+it.effect("ties a share to a requirement of the same group, by id or title", () =>
+  Effect.gen(function* () {
+    const base = { group: "导出改造小组", title: "导出方案", text: "结论：先改导出" };
+    const byTitle = yield* sendWith(ELSEWHERE, { ...base, requirement: "导出改造" });
+    expect(byTitle.sent).toMatchObject([
+      { share: { kind: "summary", title: "导出方案", requirementId: "req-export" } },
+    ]);
+    const byId = yield* sendWith(ELSEWHERE, { ...base, requirement: "req-import" });
+    expect(byId.sent).toMatchObject([{ share: { requirementId: "req-import" } }]);
+    const active = yield* sendWith(ELSEWHERE, { ...base, requirement: "导入" });
+    expect(active.sent).toMatchObject([{ share: { requirementId: "req-import" } }]);
+    for (const requirement of ["req-import-old", "导出v2"]) {
+      const refused = yield* sendWith(ELSEWHERE, { ...base, requirement });
+      expect(refused.result).toMatchObject({ code: "invalid_request" });
+      expect(refused.sent).toEqual([]);
+    }
+  }),
+);
+
+it.effect(
+  "shares workspace files only from a full-access thread, never through a link or a secret",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const workspace = yield* fs.makeTempDirectoryScoped({ prefix: "t3-lan-share-" });
+      const outside = yield* fs.makeTempDirectoryScoped({ prefix: "t3-lan-outside-" });
+      yield* fs.makeDirectory(path.join(workspace, "docs"));
+      yield* fs.writeFileString(path.join(workspace, "docs", "plan.md"), "# 导出方案\n先改导出");
+      yield* fs.writeFileString(path.join(workspace, ".env"), "TOKEN=secret");
+      yield* fs.writeFileString(path.join(workspace, ".env.example"), "TOKEN=");
+      yield* fs.writeFileString(path.join(outside, "notes.txt"), "private");
+      yield* Effect.promise(() =>
+        NodeFSP.symlink(outside, path.join(workspace, "linked"), "junction"),
+      );
+      const base = { group: "导出改造小组", title: "导出方案", text: "方案见附件" };
+      const options = { worktreePath: workspace };
+
+      const shared = yield* sendWith(
+        ELSEWHERE,
+        { ...base, files: ["docs/plan.md", path.join(workspace, ".env.example")] },
+        options,
+      );
+      expect(shared.result).toEqual({ messageId: "message-new" });
+      expect(shared.sent).toEqual([
+        {
+          type: "attachment.upload",
+          name: "plan.md",
+          mimeType: expect.any(String),
+          base64: Buffer.from("# 导出方案\n先改导出").toString("base64"),
+          purpose: "message",
+        },
+        expect.objectContaining({ type: "attachment.upload", name: ".env.example" }),
+        {
+          type: "message.send",
+          text: "方案见附件",
+          mentions: [],
+          replyTo: null,
+          attachmentIds: ["upload-1", "upload-2"],
+          share: { kind: "files", title: "导出方案" },
+          fromMyAi: true,
+        },
+      ]);
+
+      // Each of these is refused before anything is uploaded.
+      for (const [file, why] of [
+        [`../${path.basename(outside)}/notes.txt`, "is not a file in this thread's workspace"],
+        [path.join(outside, "notes.txt"), "is not a file in this thread's workspace"],
+        ["linked/notes.txt", "symbolic link"],
+        [".env", "credentials"],
+        ["docs", "is not a file."],
+        ["docs/missing.md", "does not exist"],
+      ] as const) {
+        const refused = yield* sendWith(
+          ELSEWHERE,
+          { ...base, files: ["docs/plan.md", file] },
+          options,
+        );
+        expect(refused.result, file).toMatchObject({ code: "invalid_request" });
+        expect(JSON.stringify(refused.result), file).toContain(why);
+        expect(refused.sent, file).toEqual([]);
+      }
+      // A supervised thread cannot have the server read files for it; its text still goes.
+      const supervised = { ...options, runtimeMode: "approval-required" as const };
+      const asked = yield* sendWith(ELSEWHERE, { ...base, files: ["docs/plan.md"] }, supervised);
+      expect(asked.result).toMatchObject({ code: "capability_denied" });
+      expect(asked.sent).toEqual([]);
+      expect((yield* sendWith(ELSEWHERE, base, supervised)).result).toEqual({
+        messageId: "message-new",
+      });
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

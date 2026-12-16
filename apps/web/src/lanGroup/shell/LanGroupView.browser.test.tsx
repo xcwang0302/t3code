@@ -5,6 +5,7 @@ import type {
   LanGroupMemberId,
   LanGroupMessage,
   LanGroupMessageId,
+  LanGroupTaskId,
 } from "@t3tools/contracts";
 import { assert, describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
@@ -20,7 +21,12 @@ import { useLanGroupStream } from "./groupStreams";
 import { LanGroupBrowserAppPage } from "./LanGroupBrowserPages";
 import { LanGroupSidebarSection } from "./LanGroupSidebarSection";
 import { LanGroupView } from "./LanGroupView";
-import { readMessageFocus, requestMessageFocus } from "./mentionAlerts";
+import {
+  isViewingGroup,
+  readGroupFocus,
+  requestBoardFocus,
+  requestMessageFocus,
+} from "./mentionAlerts";
 
 const GROUP = "group-export" as LanGroupId;
 const LISI = "member-lisi" as LanGroupMemberId;
@@ -189,7 +195,7 @@ describe("LanGroupView", () => {
   it("opens the chat at a message a notification asks for", async () => {
     using _group = fakeGroup("zhangsan");
     await using screen = await render(<Group />);
-    await screen.getByRole("tab", { name: "Group board" }).click();
+    await screen.getByRole("tab", { name: "Requirements" }).click();
     await act(() => requestMessageFocus(GROUP, "msg-2" as LanGroupMessageId));
     await expect
       .element(screen.getByRole("tab", { name: "Chat" }))
@@ -201,17 +207,67 @@ describe("LanGroupView", () => {
           ?.getAttribute("data-highlighted"),
       ).toBe("true"),
     );
-    expect(readMessageFocus()).toBeNull();
+    expect(readGroupFocus()).toBeNull();
+  });
+
+  it("counts what waits for me on Activity, and its rows open the chat card or the board", async () => {
+    using _group = fakeGroup("zhangsan");
+    await using screen = await render(<Group />);
+    const activity = screen.getByRole("tab", { name: /^Activity/ });
+    await expect.element(activity).toHaveAccessibleName(/1 waiting for you$/);
+    expect(isViewingGroup(GROUP)).toBe(true);
+    await activity.click();
+    // Away from the discussion, its messages alert again and nothing is marked read.
+    await vi.waitFor(() => expect(isViewingGroup(GROUP)).toBe(false));
+    await screen
+      .getByRole("button", { name: "Confirm the draft “整理财务部历史 CSV 样本”" })
+      .click();
+    await expect
+      .element(screen.getByRole("tab", { name: "Chat" }))
+      .toHaveAttribute("aria-selected", "true");
+    await vi.waitFor(() =>
+      expect(
+        screen.container
+          .querySelector('[data-message-id="msg-8"]')
+          ?.getAttribute("data-highlighted"),
+      ).toBe("true"),
+    );
+    expect(isViewingGroup(GROUP)).toBe(true);
+
+    await activity.click();
+    await screen.getByRole("button", { name: /“修复 CSV 表头乱码” is done/ }).click();
+    await expect
+      .element(screen.getByRole("tab", { name: "Requirements" }))
+      .toHaveAttribute("aria-selected", "true");
+    await expect.element(screen.getByRole("heading", { name: "修复 CSV 表头乱码" })).toBeVisible();
+  });
+
+  it("opens a notified task even when the archive is showing", async () => {
+    using group = fakeGroup("zhangsan");
+    await using screen = await render(<Group />);
+    await act(() =>
+      group.command(GROUP, { type: "task.remove", taskId: "task-csv-header" as LanGroupTaskId }),
+    );
+    await screen.getByRole("tab", { name: "Requirements" }).click();
+    await screen.getByRole("button", { name: /^Archived \(/ }).click();
+    await act(() =>
+      requestBoardFocus(GROUP, { type: "task", taskId: "task-tests" as LanGroupTaskId }),
+    );
+    await expect.element(screen.getByRole("heading", { name: "补导出测试" })).toBeVisible();
   });
 
   it("lets the owner manage the group and shows others the same settings read-only", async () => {
     using owner = fakeGroup("zhangsan", ["group.update"]);
     await using ownerScreen = await render(<Group />);
-    await ownerScreen.getByRole("tab", { name: "Settings & invite" }).click();
+    await ownerScreen.getByRole("button", { name: "Settings & invite" }).click();
     await expect
       .element(ownerScreen.getByRole("textbox", { name: "Invite link" }))
       .toHaveValue(expect.stringContaining("/lan-group/join#code=demo"));
     await expect.element(ownerScreen.getByRole("button", { name: "Remove 李四" })).toBeVisible();
+    await expect
+      .element(ownerScreen.getByRole("textbox", { name: "Group name" }))
+      .toHaveValue("导出改造小组");
+    await ownerScreen.getByText("Advanced settings").click();
     // Two quick ticks: the second builds on the first, and they reach the host in order.
     await ownerScreen.getByRole("checkbox", { name: "小王" }).click();
     await ownerScreen.getByRole("checkbox", { name: "李四" }).click();
@@ -224,14 +280,22 @@ describe("LanGroupView", () => {
       { type: "group.update", directCommanders: [LISI, XIAOWANG] },
       { type: "group.update", directCommanders: [XIAOWANG] },
     ]);
+    const groupName = ownerScreen.getByRole("textbox", { name: "Group name" });
+    await groupName.fill("  新导出组  ");
+    await userEvent.keyboard("{Enter}");
+    expect(owner.calls("group.update").at(-1)).toEqual({ type: "group.update", name: "新导出组" });
+    owner.release();
+    await expect.element(groupName).toHaveValue("新导出组");
     await ownerScreen.unmount();
 
     using _member = fakeGroup("lisi");
     await using memberScreen = await render(<Group />);
-    await memberScreen.getByRole("tab", { name: "Settings & invite" }).click();
+    await memberScreen.getByRole("button", { name: "Settings & invite" }).click();
     await expect
       .element(memberScreen.getByText(/Only the group owner can share the invite link/))
       .toBeVisible();
+    expect(memberScreen.getByRole("textbox", { name: "Group name" }).query()).toBeNull();
+    await memberScreen.getByText("Advanced settings").click();
     await expect.element(memberScreen.getByText("张三, 李四")).toBeVisible();
     expect(memberScreen.getByRole("button", { name: /^Remove / }).elements()).toHaveLength(0);
   });
@@ -239,7 +303,8 @@ describe("LanGroupView", () => {
   it("lets a member rename themselves, and the new name shows everywhere at once", async () => {
     using member = fakeGroup("lisi");
     await using screen = await render(<Group />);
-    await screen.getByRole("tab", { name: "Settings & invite" }).click();
+    await screen.getByRole("button", { name: "Settings & invite" }).click();
+    await screen.getByText("User ID").click();
     await expect.element(screen.getByText(LISI)).toBeVisible();
     const save = screen.getByRole("button", { name: "Save" });
     const name = screen.getByRole("textbox", { name: "Name" });
@@ -260,15 +325,17 @@ describe("LanGroupView", () => {
     await expect.element(save).toBeDisabled();
 
     await screen.getByRole("tab", { name: "Chat" }).click();
-    await expect.element(screen.getByText("李思思 · Member")).toBeInTheDocument();
-    // The member list beside the chat only shows on wide windows, so read it from the page.
-    const panel = screen.container.querySelector('aside[aria-label="Members"]');
+    expect(screen.getByRole("tab").elements()).toHaveLength(3);
+    expect(page.getByRole("complementary", { name: "Members" }).query()).toBeNull();
+    await screen.getByRole("button", { name: "Members" }).click();
+    const panel = page.getByRole("complementary", { name: "Members" }).element();
     const panelNames = [...(panel?.querySelectorAll("li .truncate") ?? [])].map(
       (node) => node.textContent,
     );
     expect(panelNames).toContain("李思思");
     expect(panelNames).toContain("李思思's AI");
     expect(panelNames).not.toContain("李四");
+    await userEvent.keyboard("{Escape}");
     await expect
       .element(screen.getByRole("button", { name: "Reply to 李思思" }).first())
       .toBeInTheDocument();

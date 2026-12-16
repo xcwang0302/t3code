@@ -27,6 +27,16 @@ const baseState: ThreadActionMenuState = {
 };
 
 describe("buildThreadActionMenuItems", () => {
+  it("uses the group host grant independently of the source thread's grant", () => {
+    const share = (canOperate: boolean, canShareToGroup: boolean) =>
+      buildThreadActionMenuItems({ ...baseState, canOperate, canShareToGroup }).find(
+        (item) => item.id === "share-lan-group",
+      );
+    expect(share(true, false)).toBeUndefined();
+    expect(share(false, true)?.id).toBe("share-lan-group");
+    expect(share(false, true)?.disabled).not.toBe(true);
+  });
+
   it.each([false, true])(
     "disables both lifecycle directions without permission (reversed: %s)",
     (reversed) => {

@@ -1,6 +1,6 @@
 # LAN group chat
 
-Asks the LAN group's group AI real requests with its real prompt (`chatPrompt` in `apps/server/src/lanGroup/ai/logic.ts`) and grades the parsed answer: plain chat makes no draft and changes nothing, "派任务" makes a draft from the discussion or the request with the people it named and none it guessed, an edit becomes a board operation, an unclear "调顺序" asks which order, and no verdict is given for anyone.
+Asks the LAN group's group AI real requests with its real prompt (`chatPrompt` in `apps/server/src/lanGroup/ai/logic.ts`) and grades the parsed answer: plain chat makes no draft and changes nothing, "派任务" makes a draft from the discussion or the request with the people it named and none it guessed, an edit becomes a board operation, an unclear "调顺序" asks which order, a question about delivered work names failing checks or says it is unsure when nothing backs it, and no verdict is given for anyone.
 
 ## Run
 
@@ -19,4 +19,4 @@ Add an entry to `cases.ts` with an `id`, a `source`, the chat `history`, the boa
 
 ## Cost
 
-One model call per case and sample: seven cases at three samples is 21 calls on the chosen Codex model.
+One model call per case and sample: nine cases at three samples is 27 calls on the chosen Codex model.

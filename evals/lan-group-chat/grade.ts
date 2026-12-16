@@ -55,5 +55,8 @@ export function grade(expect: Expect, answer: ChatAnswer): { pass: boolean; why:
   for (const words of expect.replyMentions ?? []) {
     if (!answer.reply.includes(words)) why.push(`reply does not say ${words}`);
   }
+  for (const pattern of expect.replyMatches ?? []) {
+    if (!pattern.test(answer.reply)) why.push(`reply does not match ${pattern}`);
+  }
   return { pass: why.length === 0, why };
 }

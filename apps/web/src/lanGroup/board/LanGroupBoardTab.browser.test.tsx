@@ -12,7 +12,7 @@ import type {
 } from "@t3tools/contracts";
 import { useState } from "react";
 import { describe, expect, it } from "vite-plus/test";
-import { page } from "vite-plus/test/browser";
+import { page, userEvent } from "vite-plus/test/browser";
 
 import { act, render } from "../../../test/render";
 import { createFakeLanGroupClient } from "../client/fakeClient";
@@ -240,6 +240,9 @@ const exportDelivered = (tasks: ReadonlyArray<LanGroupTask>) =>
   );
 
 const detail = () => page.getByRole("complementary", { name: "Details" });
+/** The open requirement's title, which lists the board's requirements to switch to. */
+const openPicker = () => page.getByRole("button", { name: /, switch requirement$/ }).click();
+const picker = () => page.getByRole("dialog");
 
 describe("LanGroupBoardTab", () => {
   it("draws the board of prototype 02 and opens a task's detail", async () => {
@@ -247,12 +250,13 @@ describe("LanGroupBoardTab", () => {
     await page.viewport(1240, 860);
     await using screen = await render(<Board initial={null} />);
 
-    const doing = page.getByRole("region", { name: "In progress" });
-    await expect.element(doing.getByText("李四's AI does it · 李四 reviews")).toBeVisible();
-    const todo = page.getByRole("region", { name: "To do" });
-    await expect.element(todo.getByText("Waits for “补导出测试”")).toBeVisible();
+    await openPicker();
+    await expect.element(picker().getByText("Waiting for 李四's AI to deliver")).toBeVisible();
+    await expect.element(picker().getByText("Waits for “补导出测试”")).toBeVisible();
 
-    await doing.getByText("补导出测试", { exact: true }).click();
+    await picker().getByText("补导出测试", { exact: true }).click();
+    await expect.element(screen.getByRole("heading", { name: /^Standalone tasks/ })).toBeVisible();
+    await expect.element(screen.getByText("Waits for “补导出测试”")).toBeVisible();
     await expect.element(screen.getByText("Task details")).toBeVisible();
     await expect.element(screen.getByText("#43 · 补导出测试")).toBeVisible();
     await expect.element(screen.getByText("Checks running")).toBeVisible();
@@ -268,6 +272,8 @@ describe("LanGroupBoardTab", () => {
     );
     await page.viewport(1240, 860);
     await using screen = await render(<Board initial={null} />);
+    await openPicker();
+    await picker().getByText("登录页改版", { exact: true }).click();
     await expect.element(screen.getByText("验收 Excel 导出", { exact: true })).toBeVisible();
     await group.push({
       type: "requirement.upserted",
@@ -303,9 +309,11 @@ describe("LanGroupBoardTab", () => {
     await page.viewport(1240, 860);
     await using screen = await render(<Board initial={TESTS} />);
 
-    const review = page.getByRole("region", { name: "To review" });
-    await expect.element(review.getByText("Waits for your review")).toBeVisible();
+    await expect.element(screen.getByText("Delivered · waiting for your review")).toBeVisible();
     await expect.element(screen.getByText("Checks passed")).toBeVisible();
+    await expect.element(detail().getByText("订单导出.png")).not.toBeInTheDocument();
+    await detail().getByText("Delivery details").click();
+    await expect.element(detail().getByText("三组测试都通过")).toBeVisible();
     // The demo data has no files, so the screenshot shows by name, as in the chat.
     await expect.element(screen.getByText("订单导出.png")).toBeVisible();
     await page.getByRole("button", { name: "Pass", exact: true }).click();
@@ -389,7 +397,7 @@ describe("LanGroupBoardTab", () => {
 
     await page.getByRole("button", { name: "Hand on when done…" }).click();
     await expect
-      .element(screen.getByText("The new task starts once “发布 Excel 导出” is done."))
+      .element(page.getByText("The new task starts once “发布 Excel 导出” is done."))
       .toBeVisible();
     await page.getByRole("textbox", { name: "Title" }).fill("通知财务");
     await page.getByRole("button", { name: "Add task" }).click();
@@ -465,20 +473,20 @@ describe("LanGroupBoardTab", () => {
       },
     ]);
     await page.viewport(1240, 860);
-    await using screen = await render(<Board initial={"task-sign-off" as LanGroupTaskId} />);
+    await using _screen = await render(<Board initial={"task-sign-off" as LanGroupTaskId} />);
 
     await page.getByRole("button", { name: "Hand to an AI…" }).click();
     // My own AI comes first, with its model settings.
     await expect
       .element(
-        screen.getByText("Your AI's settings for this group pick the model and reasoning effort."),
+        page.getByText("Your AI's settings for this group pick the model and reasoning effort."),
       )
       .toBeVisible();
     await page.getByRole("combobox", { name: "Which AI does the task" }).click();
     await page.getByRole("option", { name: "Group AI" }).click();
     await expect
       .element(
-        screen.getByText(
+        page.getByText(
           "The group AI's settings pick the model. The group owner may have to accept the task first.",
         ),
       )
@@ -539,7 +547,7 @@ describe("LanGroupBoardTab", () => {
 
     await page.getByRole("button", { name: "Delete…" }).click();
     await expect
-      .element(screen.getByText(/^It leaves the group board and never counts as done/))
+      .element(page.getByText(/^It leaves the group board and never counts as done/))
       .toBeVisible();
     await page.getByRole("button", { name: "Delete", exact: true }).click();
     expect(group.sent[1]).toEqual({ type: "task.delete", taskId: RELEASE });
@@ -571,12 +579,12 @@ describe("LanGroupBoardTab", () => {
       ),
     );
     await page.viewport(1240, 860);
-    await using screen = await render(<Board initial={TESTS} />);
+    await using _screen = await render(<Board initial={TESTS} />);
 
     await page.getByRole("button", { name: "Delete…" }).click();
     await expect
       .element(
-        screen.getByText("It cannot be deleted while other tasks wait on it: “验收 Excel 导出”."),
+        page.getByText("It cannot be deleted while other tasks wait on it: “验收 Excel 导出”."),
       )
       .toBeVisible();
     await expect
@@ -589,53 +597,85 @@ describe("LanGroupBoardTab", () => {
       .element(page.getByRole("combobox", { name: "Who the task is for" }))
       .toBeDisabled();
     await expect
-      .element(screen.getByText("Who it is for can only change before it starts."))
+      .element(page.getByText("Who it is for can only change before it starts."))
       .toBeVisible();
     expect(group.sent).toEqual([]);
   });
 
-  it("puts one card per requirement in its column, with what matters most on its face", async () => {
+  it("lists every requirement in the picker, with what matters most on its face", async () => {
     using _group = fakeGroup("zhangsan", false, asIs, asIs);
     await page.viewport(1240, 860);
     await using screen = await render(<Board initial={null} />);
 
-    const todo = page.getByRole("region", { name: "To do" });
-    const doing = page.getByRole("region", { name: "In progress" });
-    const done = page.getByRole("region", { name: "Done" });
-    await expect.element(doing.getByText("订单支持 Excel 导出", { exact: true })).toBeVisible();
-    await expect.element(doing.getByText("2/6")).toBeVisible();
-    await expect.element(doing.getByText("1 doc")).toBeVisible();
-    // Its two rows: a sub-requirement waiting for the group AI, one waiting on the other.
-    await expect.element(doing.getByText("导出功能 · Sub-requirement")).toBeVisible();
-    await expect.element(doing.getByText("Waits for “导出功能”")).toBeVisible();
-    await expect.element(doing.getByText("All 6 tasks")).toBeVisible();
+    // The first open requirement opens by itself.
+    await expect
+      .element(screen.getByRole("heading", { name: /^订单支持 Excel 导出/ }))
+      .toBeVisible();
+    await openPicker();
+    const list = picker();
+    await expect.element(list.getByText("3/6 delivered")).toBeVisible();
+    await expect.element(list.getByText("2/6 accepted")).toBeVisible();
+    await expect.element(list.getByText("1 doc")).not.toBeInTheDocument();
+    await expect.element(list.getByText("Waiting for Group AI to accept it")).toBeVisible();
     // 小王 offers no AI, so the login page is stuck: one red line.
-    await expect.element(todo.getByText("登录页改版", { exact: true })).toBeVisible();
-    await expect.element(todo.getByText("小王's AI can't start work")).toBeVisible();
-    await expect.element(screen.getByText("整理财务部历史 CSV 样本")).not.toBeInTheDocument();
-    await expect.element(done.getByText("修复 CSV 表头乱码")).toBeVisible();
+    await expect.element(list.getByText("登录页改版", { exact: true })).toBeVisible();
+    await expect.element(list.getByText("小王's AI can't start work")).toBeVisible();
+    await expect.element(page.getByText("整理财务部历史 CSV 样本")).not.toBeInTheDocument();
+    await expect.element(list.getByText("修复 CSV 表头乱码")).not.toBeInTheDocument();
+    await list.getByRole("button", { name: "Show completed cards" }).click();
+    await expect.element(list.getByText("修复 CSV 表头乱码")).toBeVisible();
+    await list.getByRole("button", { name: "Hide completed cards" }).click();
+    await expect.element(list.getByText("修复 CSV 表头乱码")).not.toBeInTheDocument();
+  });
+
+  it("counts all six deliveries before the first verdict and updates both counts on return", async () => {
+    using group = fakeGroup(
+      "lisi",
+      false,
+      (tasks) =>
+        tasks.map((task) =>
+          task.requirementId?.startsWith("req-excel")
+            ? { ...task, column: "review", waitsOn: [], completedAt: null }
+            : task,
+        ),
+      asIs,
+    );
+    await using screen = await render(<Board initial={null} />);
+    await expect.element(screen.getByText("6/6 delivered")).toBeVisible();
+    await expect.element(screen.getByText("0/6 accepted")).toBeVisible();
+    await group.push({
+      type: "task.upserted",
+      task: { ...group.task(TESTS), column: "todo", round: 1 },
+    });
+    await expect.element(screen.getByText("5/6 delivered")).toBeVisible();
   });
 
   it("filters to my cards and to what waits for my review, which opens the whole review", async () => {
     using _group = fakeGroup("lisi", false, exportDelivered, asIs);
     await page.viewport(1240, 860);
-    await using screen = await render(<Board initial={null} />);
+    await using _screen = await render(<Board initial={null} />);
 
-    await expect.element(screen.getByText("修复 CSV 表头乱码")).toBeVisible();
+    await openPicker();
+    await picker().getByRole("button", { name: "Show completed cards" }).click();
+    await expect.element(picker().getByText("修复 CSV 表头乱码")).toBeVisible();
+    await userEvent.keyboard("{Escape}");
     await page.getByRole("button", { name: "Mine" }).click();
-    await expect.element(screen.getByText("登录页改版", { exact: true })).toBeVisible();
-    await expect.element(screen.getByText("修复 CSV 表头乱码")).not.toBeInTheDocument();
+    await openPicker();
+    await expect.element(picker().getByText("登录页改版", { exact: true })).toBeVisible();
+    await expect.element(picker().getByText("修复 CSV 表头乱码")).not.toBeInTheDocument();
+    await userEvent.keyboard("{Escape}");
 
     await page.getByRole("button", { name: "For my review 1" }).click();
-    await expect.element(screen.getByText("登录页改版", { exact: true })).not.toBeInTheDocument();
-    await expect.element(screen.getByText("Waits for “导出功能”")).not.toBeInTheDocument();
-    await screen.getByText("订单支持 Excel 导出", { exact: true }).click();
+    await openPicker();
+    await expect.element(picker().getByText("登录页改版", { exact: true })).not.toBeInTheDocument();
+    await expect.element(picker().getByText("Waits for “导出功能”")).not.toBeInTheDocument();
+    await picker().getByText("订单支持 Excel 导出", { exact: true }).click();
     await expect
       .element(detail().getByRole("heading", { name: "导出功能 · Whole review" }))
       .toBeVisible();
   });
 
-  it("opens each pending review on one card independently", async () => {
+  it("opens each pending review of the open requirement independently", async () => {
     using _group = fakeGroup(
       "lisi",
       false,
@@ -654,6 +694,7 @@ describe("LanGroupBoardTab", () => {
       asIs,
     );
     await using screen = await render(<Board initial={null} />);
+    await expect.element(screen.getByText("2 reviews waiting for you")).toBeVisible();
     await screen.getByRole("button", { name: "For my review 2" }).click();
     await screen.getByRole("button", { name: "补导出测试", exact: true }).click();
     await expect.element(detail().getByRole("heading", { name: "补导出测试" })).toBeVisible();
@@ -682,7 +723,14 @@ describe("LanGroupBoardTab", () => {
     const panel = detail();
     await expect.element(panel.getByText("#43 · 补导出测试")).toBeVisible();
     await expect.element(panel.getByText("Checks passed")).toBeVisible();
+    await expect.element(panel.getByText("补齐了三组测试。")).not.toBeInTheDocument();
+    await expect.element(panel.getByText("三组测试都通过")).not.toBeInTheDocument();
+    await panel.getByText("Delivery details").first().click();
     await expect.element(panel.getByText("补齐了三组测试。")).toBeVisible();
+    await expect.element(panel.getByText("三组测试都通过")).toBeVisible();
+    await expect.element(panel.getByText("导出测试用例")).toBeVisible();
+    await expect.element(panel.getByText("From the requirement")).not.toBeVisible();
+    await panel.getByText("Documents", { exact: true }).click();
     await expect.element(panel.getByText("From the requirement")).toBeVisible();
 
     await page.getByRole("button", { name: "Pass 3" }).click();
@@ -693,6 +741,26 @@ describe("LanGroupBoardTab", () => {
       expectedRound: 0,
     });
     await expect.element(screen.getByText("Passed. Everything here is done.")).toBeVisible();
+  });
+
+  it("opens a report when checks fail even without a PR and ignores a prior round", async () => {
+    using group = fakeGroup("lisi", false, exportDelivered, asIs);
+    await using screen = await render(
+      <Board initial={{ type: "review", requirementId: "req-excel-export" as never }} />,
+    );
+    const task = group.task(TESTS);
+    const progress = { ...task.progress!, checks: "failing" as const, prUrl: null };
+    await group.push({ type: "task.upserted", task: { ...task, progress } });
+    await expect.element(screen.getByText("Checks failed")).toBeVisible();
+    await expect.element(screen.getByText("补齐了三组测试。")).toBeVisible();
+    await detail().getByRole("button", { name: "补导出测试", exact: true }).click();
+    await expect.element(detail().getByText("补齐了三组测试。")).toBeVisible();
+    await group.push({
+      type: "task.upserted",
+      task: { ...task, progress, round: 1, column: "todo" },
+    });
+    await expect.element(detail().getByText("Checks failed")).not.toBeInTheDocument();
+    await expect.element(detail().getByText("补齐了三组测试。")).not.toBeInTheDocument();
   });
 
   it.each(["round", "items"])("clears a return when the review %s changes", async (change) => {
@@ -747,16 +815,16 @@ describe("LanGroupBoardTab", () => {
       });
       return tracked;
     });
-    await using screen = await render(<Board initial={null} />);
-    await expect.element(screen.getByText("补导出测试", { exact: true })).toBeVisible();
+    await using screen = await render(<Board initial={TESTS} />);
+    await expect.element(detail().getByRole("heading", { name: "补导出测试" })).toBeVisible();
     const initial = scans;
     await group.push({ type: "read.updated", readSeq: 9 });
-    await screen.getByText("补导出测试", { exact: true }).click();
-    await expect.element(detail().getByRole("heading", { name: "补导出测试" })).toBeVisible();
+    await screen.getByText("验收 Excel 导出", { exact: true }).click();
+    await expect.element(detail().getByRole("heading", { name: "验收 Excel 导出" })).toBeVisible();
     expect(scans).toBe(initial);
   });
 
-  it("keeps card titles readable and scrolls the columns beside the open detail", async () => {
+  it("keeps the open requirement readable beside the open detail", async () => {
     using _group = fakeGroup("lisi", false, asIs, asIs);
     await page.viewport(1280, 800);
     await using screen = await render(
@@ -765,21 +833,14 @@ describe("LanGroupBoardTab", () => {
       </div>,
     );
     await expect.element(detail()).toBeVisible();
-    const doing = screen.getByRole("region", { name: "In progress" });
-    const columns = doing.element().parentElement!;
-    expect(doing.element().clientWidth).toBeGreaterThanOrEqual(240);
-    expect(
-      doing.getByText("导出功能 · Sub-requirement").element().clientWidth,
-    ).toBeGreaterThanOrEqual(72);
-    expect(doing.getByText("上线 · Sub-requirement").element().clientWidth).toBeGreaterThanOrEqual(
-      72,
-    );
-    const done = screen.getByRole("region", { name: "Done" }).element();
-    done.scrollIntoView({ inline: "end" });
-    expect(columns.scrollLeft).toBeGreaterThan(0);
-    expect(done.getBoundingClientRect().right).toBeLessThanOrEqual(
+    const title = screen.getByRole("heading", { name: /^订单支持 Excel 导出/ }).element();
+    expect(title.clientWidth).toBeGreaterThanOrEqual(title.scrollWidth);
+    const flow = screen.getByRole("group", { name: "Flow" }).element();
+    expect(flow.getBoundingClientRect().right).toBeLessThanOrEqual(
       detail().element().getBoundingClientRect().left,
     );
+    const main = flow.closest(".overflow-y-auto")!;
+    expect(main.scrollWidth).toBe(main.clientWidth);
   });
 
   it("shows task and sub-requirement names in the narrow board's plan", async () => {
@@ -790,7 +851,7 @@ describe("LanGroupBoardTab", () => {
         <Board initial={null} />
       </div>,
     );
-    await screen.getByText("订单支持 Excel 导出", { exact: true }).click();
+    await screen.getByRole("button", { name: "Details", exact: true }).click();
     for (const name of ["导出功能", "上线", "确认导出字段", "改导出代码"]) {
       const title = detail().getByText(name, { exact: true });
       await expect.element(title).toBeVisible();
@@ -827,7 +888,7 @@ describe("LanGroupBoardTab", () => {
       await page.getByRole("button", { name: "Add link" }).click();
     }
     await page.getByRole("button", { name: "Add task" }).click();
-    await expect.element(screen.getByRole("alert")).toHaveTextContent("Offline");
+    await expect.element(page.getByRole("alert")).toHaveTextContent("Offline");
     await page.getByRole("button", { name: /Add task|Retry/ }).click();
     await expect.element(screen.getByRole("heading", { name: "Release" })).toBeVisible();
     expect(
@@ -858,7 +919,7 @@ describe("LanGroupBoardTab", () => {
   });
 
   it("identifies the missing delivery on an incomplete whole review", async () => {
-    using _group = fakeGroup(
+    using group = fakeGroup(
       "lisi",
       false,
       (tasks) =>
@@ -867,11 +928,17 @@ describe("LanGroupBoardTab", () => {
         ),
       asIs,
     );
-    await using screen = await render(
+    await using _screen = await render(
       <Board initial={{ type: "review", requirementId: "req-excel-export" as never }} />,
     );
-    await expect.element(screen.getByText("Waiting for 李四's AI to deliver")).toBeVisible();
+    await expect.element(detail().getByText("Waiting for 李四's AI to deliver")).toBeVisible();
     await expect.element(detail().getByText(/starts once it passes/)).not.toBeInTheDocument();
+    await group.push({
+      type: "task.upserted",
+      task: { ...group.task(TESTS), column: "review", waitsOn: ["task-login" as LanGroupTaskId] },
+    });
+    await expect.element(detail().getByText("Waits for “按新设计稿改登录页”")).toBeVisible();
+    await expect.element(detail().getByRole("button", { name: "Pass 3" })).not.toBeInTheDocument();
   });
 
   it("shows inherited archives and restricts restoration to editors", async () => {
@@ -915,9 +982,11 @@ describe("LanGroupBoardTab", () => {
     await page.viewport(1240, 860);
     await using screen = await render(<Board initial={null} />);
 
-    await screen.getByText("订单支持 Excel 导出", { exact: true }).click();
+    await screen.getByRole("button", { name: "Details", exact: true }).click();
     const panel = detail();
-    await expect.element(panel.getByText("Asked by 张三 in the chat · 2/6 done")).toBeVisible();
+    await expect.element(panel.getByText("Asked by 张三 in the chat")).toBeVisible();
+    await expect.element(panel.getByText("3/6 delivered")).toBeVisible();
+    await expect.element(panel.getByText("2/6 accepted")).toBeVisible();
     await expect.element(panel.getByText("Sub-requirement · waits for “导出功能”")).toBeVisible();
     // The task 李四's AI handed out sits under the task it came from, reviewed with it.
     await expect.element(panel.getByRole("img", { name: "Handed out by an AI" })).toBeVisible();
@@ -978,6 +1047,90 @@ describe("LanGroupBoardTab", () => {
     await panel.getByRole("button", { name: "写导出使用说明", exact: true }).hover();
     await expect
       .element(panel.getByRole("button", { name: "Move “写导出使用说明” down" }))
+      .toBeVisible();
+  });
+
+  it("draws the sub-requirements as a flow and opens the one picked beside it", async () => {
+    using _group = fakeGroup("zhangsan", false, asIs, asIs);
+    await page.viewport(1240, 860);
+    await using screen = await render(<Board initial={null} />);
+
+    const flow = screen.getByRole("group", { name: "Flow" });
+    const exporting = flow.getByRole("button", { name: /^导出功能 · / });
+    const launch = flow.getByRole("button", { name: "上线 · Waits for “导出功能”" });
+    await expect.element(exporting).toBeVisible();
+    // 上线 waits for 导出功能, so it sits below it.
+    expect(launch.element().getBoundingClientRect().top).toBeGreaterThan(
+      exporting.element().getBoundingClientRect().bottom,
+    );
+    await launch.click();
+    await expect.element(detail().getByRole("heading", { name: "上线" })).toBeVisible();
+    await expect.element(launch).toHaveAttribute("aria-pressed", "true");
+  });
+
+  it("folds each sub-requirement's tasks open in the list, keeping delivered apart from accepted", async () => {
+    using _group = fakeGroup("zhangsan", false, asIs, asIs);
+    await page.viewport(1240, 860);
+    await using screen = await render(<Board initial={null} />);
+
+    await screen.getByRole("button", { name: "List", exact: true }).click();
+    await expect.element(screen.getByText("改导出代码")).not.toBeInTheDocument();
+    await screen.getByRole("button", { name: /^导出功能/, expanded: false }).click();
+    await expect
+      .element(screen.getByRole("button", { name: /^改导出代码.*Accepted$/ }))
+      .toBeVisible();
+    await expect
+      .element(
+        screen.getByRole("button", {
+          name: /^写导出使用说明.*Delivered · reviewed with the rest$/,
+        }),
+      )
+      .toBeVisible();
+    await expect.element(screen.getByRole("img", { name: "Handed out by an AI" })).toBeVisible();
+    await expect.element(screen.getByText("Reviewed by 李四")).toBeVisible();
+    await screen.getByRole("button", { name: "Expand all" }).click();
+    await screen.getByRole("button", { name: /^发布到生产环境/ }).click();
+    await expect.element(detail().getByRole("heading", { name: "发布到生产环境" })).toBeVisible();
+    await screen.getByRole("button", { name: "Collapse all" }).click();
+    await expect.element(screen.getByText("改导出代码")).not.toBeInTheDocument();
+  });
+
+  it("opens a linked task's requirement with its sub-requirement picked and folded open", async () => {
+    using _group = fakeGroup("zhangsan", false, asIs, asIs);
+    await page.viewport(1240, 860);
+    await using screen = await render(<Board initial={TESTS} />);
+
+    await expect
+      .element(
+        screen.getByRole("group", { name: "Flow" }).getByRole("button", { name: /^导出功能 · / }),
+      )
+      .toHaveAttribute("aria-pressed", "true");
+    await screen.getByRole("button", { name: "List", exact: true }).click();
+    await expect
+      .element(screen.getByRole("button", { name: /^导出功能/, expanded: true }))
+      .toBeVisible();
+    await expect
+      .element(screen.getByRole("button", { name: /^补导出测试/ }))
+      .toHaveAttribute("aria-current", "true");
+  });
+
+  it("shows a requirement without sub-requirements as a plain task list", async () => {
+    using _group = fakeGroup("lisi", false, asIs, asIs);
+    await page.viewport(1240, 860);
+    await using screen = await render(
+      <Board initial={{ type: "requirement", requirementId: "req-login" as never }} />,
+    );
+
+    await expect
+      .element(screen.getByRole("heading", { name: "登录页改版, switch requirement" }))
+      .toBeVisible();
+    await expect
+      .element(screen.getByRole("button", { name: "List", exact: true }))
+      .not.toBeInTheDocument();
+    await expect
+      .element(
+        screen.getByRole("button", { name: /^按新设计稿改登录页.*小王's AI can't start work$/ }),
+      )
       .toBeVisible();
   });
 });

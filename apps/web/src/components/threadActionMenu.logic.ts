@@ -28,6 +28,7 @@ export type ThreadActionMenuId =
   | "regenerate-title"
   | "mark-unread"
   | "share-guest"
+  | "share-lan-group"
   | "copy"
   | "copy-path"
   | "copy-branch"
@@ -133,6 +134,8 @@ export interface ThreadActionMenuState {
   readonly snoozePresets: ReadonlyArray<SnoozePreset>;
   /** Guest links need their own grant, so the caller checks it instead of `canOperate`. */
   readonly canShareWithGuest?: boolean;
+  /** LAN groups belong to the primary environment, which may differ from the thread's. */
+  readonly canShareToGroup?: boolean;
   readonly folderMenu?: ContextMenuItem<ThreadFolderMenuId> | null;
   readonly boardMenu?: ContextMenuItem<BoardMenuId> | null;
   /** A No project thread with its own folder, on a server that can promote it. */
@@ -148,6 +151,7 @@ export function threadActionRequiresOperate(action: ThreadActionMenuId): boolean
     "project-settings",
     "mark-unread",
     "share-guest",
+    "share-lan-group",
     "copy",
     "copy-path",
     "copy-branch",
@@ -260,6 +264,9 @@ export function buildThreadActionMenuItems(
       : []),
     ...(state.canShareWithGuest
       ? [{ id: "share-guest" as const, label: resolve(msg("Share with guest")), icon: "user-plus" }]
+      : []),
+    ...(state.canShareToGroup
+      ? [{ id: "share-lan-group" as const, label: resolve(msg("Share to collaboration group…")) }]
       : []),
     ...(state.projectFilter
       ? [

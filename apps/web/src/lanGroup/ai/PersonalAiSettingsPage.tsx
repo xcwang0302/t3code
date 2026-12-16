@@ -352,9 +352,8 @@ function PendingRequest({ request }: { readonly request: LanGroupAiRequest }) {
         title: gt("Could not answer the request"),
         description: errorDescription(error),
       });
-    } finally {
-      setSending(null);
     }
+    setSending(null);
   };
   return (
     <article className="flex min-w-0 flex-col gap-2.5 rounded-xl border border-border/60 bg-card p-4">

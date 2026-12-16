@@ -92,7 +92,9 @@ describe("the fake LAN group client", () => {
       ...snapshot.tasks.find((t) => t.id === T3)!.docLinks,
     ];
     expect(links).toHaveLength(3);
-    expect(snapshot.tasks.filter((t) => t.requirementId === null)).toHaveLength(2);
+    expect(snapshot.tasks.filter((t) => t.requirementId === null).map((task) => task.id)).toEqual([
+      "task-csv-header",
+    ]);
   });
 
   it("keeps uploaded files to show, and sends them with a message or a new task", async () => {

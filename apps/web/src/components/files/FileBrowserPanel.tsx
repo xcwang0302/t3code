@@ -6,7 +6,12 @@ import type {
   ContextMenuItem as TreeContextMenuItem,
   ContextMenuOpenContext as TreeContextMenuOpenContext,
 } from "@pierre/trees";
-import type { ContextMenuSource, EnvironmentId, ProjectEntry } from "@t3tools/contracts";
+import {
+  AuthOrchestrationOperateScope,
+  type ContextMenuSource,
+  type EnvironmentId,
+  type ProjectEntry,
+} from "@t3tools/contracts";
 import { FileTree, useFileTree, useFileTreeSearch, useFileTreeSelector } from "@pierre/trees/react";
 import { settlePromise } from "@t3tools/client-runtime/state/runtime";
 import { serializeComposerFileLink } from "@t3tools/shared/composerTrigger";
@@ -25,7 +30,10 @@ import { useStableCallback } from "~/hooks/useStableCallback";
 import { useTheme } from "~/hooks/useTheme";
 import { useWorkspaceMutationRefresh } from "~/hooks/useWorkspaceMutationRefresh";
 import { useFileContextMenu, type FileContextMenuAction } from "~/fileContextMenu";
+import { openLanGroupShare } from "~/lanGroup/share/shareDialogState";
 import { readLocalApi } from "~/localApi";
+import { readPrimaryEnvironmentId } from "~/state/environments";
+import { readEnvironmentScope } from "~/state/session";
 import { T3_PIERRE_ICONS } from "~/pierre-icons";
 import {
   PIERRE_TREE_UNSAFE_CSS,
@@ -245,6 +253,7 @@ export default function FileBrowserPanel({
         isDirectory: item.kind === "directory",
       };
       const fileMenuItems = fileContextMenu.buildItems(fileTarget);
+      const primary = readPrimaryEnvironmentId();
       // The app menu owns focus; the tree's outside-click handler would dismiss it before click.
       context.close({ restoreFocus: !pointerIsFresh });
       void settlePromise(async () => {
@@ -253,6 +262,11 @@ export default function FileBrowserPanel({
             ...fileMenuItems,
             { id: "copy-mention", label: gt("Copy mention") },
             { id: "add-to-chat", label: gt("Add to chat") },
+            ...(item.kind === "directory" ||
+            primary === null ||
+            !readEnvironmentScope(primary, AuthOrchestrationOperateScope)
+              ? []
+              : [{ id: "share-lan-group", label: gt("Share to collaboration group…") }]),
           ],
           position,
           pointerIsFresh ? pointer.source : undefined,
@@ -263,6 +277,10 @@ export default function FileBrowserPanel({
           fileMenuItems.some((entry) => entry.id === clicked) || clicked.startsWith("editor:");
         if (isFileMenuAction) {
           await fileContextMenu.activate(clicked as FileContextMenuAction, fileTarget);
+          return;
+        }
+        if (clicked === "share-lan-group") {
+          openLanGroupShare({ type: "file", environmentId, cwd, path: relativePath });
           return;
         }
         if (clicked === "copy-mention") {

@@ -242,9 +242,8 @@ function PendingActions({
       });
     } catch (error) {
       setFailure(error instanceof Error ? error.message : String(error));
-    } finally {
-      setSending(false);
     }
+    setSending(false);
   };
 
   if (!proposal.deciders.includes(snapshot.me)) {

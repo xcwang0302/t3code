@@ -54,7 +54,12 @@ import {
 import { LanGroupDocLinks } from "./LanGroupDocLinks";
 import { LanGroupNewTaskDialog } from "./LanGroupNewTaskDialog";
 import { LanGroupRequirementDialog } from "./LanGroupRequirementDialog";
-import { AssigneeTag, useAssigneeName, useReviewLabel } from "./LanGroupTaskMarks";
+import {
+  AssigneeTag,
+  RequirementProgress,
+  useAssigneeName,
+  useReviewLabel,
+} from "./LanGroupTaskMarks";
 
 /**
  * A requirement or sub-requirement beside the board: who asked for it, its task plan in plan
@@ -157,21 +162,14 @@ export function LanGroupRequirementDetail({
         <h2 className="mt-1 text-base leading-6 font-semibold break-words text-foreground">
           {requirement.title}
         </h2>
-        <p className="mt-0.5 text-xs text-muted-foreground">
-          {isSub
-            ? gt("{done}/{total} done", { done: rollup.done, total: rollup.total })
-            : requirement.sourceMessageId !== null
-              ? gt("Asked by {name} in the chat · {done}/{total} done", {
-                  name: requester ?? someone,
-                  done: rollup.done,
-                  total: rollup.total,
-                })
-              : gt("Asked by {name} · {done}/{total} done", {
-                  name: requester ?? someone,
-                  done: rollup.done,
-                  total: rollup.total,
-                })}
-        </p>
+        {!isSub ? (
+          <p className="mt-0.5 text-xs text-muted-foreground">
+            {requirement.sourceMessageId !== null
+              ? gt("Asked by {name} in the chat", { name: requester ?? someone })
+              : gt("Asked by {name}", { name: requester ?? someone })}
+          </p>
+        ) : null}
+        <RequirementProgress rollup={rollup} />
         {archived ? (
           <p className="mt-1 text-xs text-muted-foreground">
             {gt("Archived. Restore it from the board's archive.")}
@@ -183,14 +181,14 @@ export function LanGroupRequirementDetail({
 
         {isSub ? (
           <dl className="mt-3 grid grid-cols-[6rem_minmax(0,1fr)] items-center gap-x-2 gap-y-1.5 text-xs">
-            <dt className="text-muted-foreground">{gt("New tasks go to")}</dt>
-            <dd>
-              {requirement.defaultAssignee === null ? (
-                <span className="text-muted-foreground">{gt("Not set")}</span>
-              ) : (
-                <AssigneeTag assignee={requirement.defaultAssignee} members={members} me={me} />
-              )}
-            </dd>
+            {requirement.defaultAssignee !== null ? (
+              <>
+                <dt className="text-muted-foreground">{gt("New tasks go to")}</dt>
+                <dd>
+                  <AssigneeTag assignee={requirement.defaultAssignee} members={members} me={me} />
+                </dd>
+              </>
+            ) : null}
             <dt className="text-muted-foreground">
               {gt("Reviewed by", { $context: "who gives a sub-requirement's whole review" })}
             </dt>
@@ -225,22 +223,18 @@ export function LanGroupRequirementDetail({
                 <AssigneeTag assignee={requirement.reviewer} members={members} me={me} />
               )}
             </dd>
-            <dt className="text-muted-foreground">{gt("Waits for")}</dt>
-            <dd className="flex flex-wrap gap-x-2">
-              {waitsOn.length === 0 ? (
-                <span className="text-muted-foreground">{gt("Nothing")}</span>
-              ) : (
-                waitsOn.map(requirementLink)
-              )}
-            </dd>
-            <dt className="text-muted-foreground">{gt("Waited for by")}</dt>
-            <dd className="flex flex-wrap gap-x-2">
-              {waitedBy.length === 0 ? (
-                <span className="text-muted-foreground">{gt("Nothing")}</span>
-              ) : (
-                waitedBy.map(requirementLink)
-              )}
-            </dd>
+            {waitsOn.length > 0 ? (
+              <>
+                <dt className="text-muted-foreground">{gt("Waits for")}</dt>
+                <dd className="flex flex-wrap gap-x-2">{waitsOn.map(requirementLink)}</dd>
+              </>
+            ) : null}
+            {waitedBy.length > 0 ? (
+              <>
+                <dt className="text-muted-foreground">{gt("Waited for by")}</dt>
+                <dd className="flex flex-wrap gap-x-2">{waitedBy.map(requirementLink)}</dd>
+              </>
+            ) : null}
           </dl>
         ) : null}
 
@@ -260,15 +254,13 @@ export function LanGroupRequirementDetail({
           </Button>
         ) : null}
 
-        <section className="mt-4">
-          <h3 className="mb-1 text-xs font-medium text-muted-foreground">
-            {gt("Tasks", { $context: "a group requirement's task plan" })}
-          </h3>
-          {rows.length === 0 ? (
-            <p className="text-xs text-muted-foreground">{gt("No tasks yet.")}</p>
-          ) : (
-            <div className="overflow-x-auto rounded-lg border border-border bg-card text-xs">
-              <div className="grid grid-cols-[minmax(8rem,1fr)_4.5rem_5rem] items-center gap-2 px-2.5 py-1 text-2xs text-muted-foreground">
+        {rows.length > 0 ? (
+          <section className="mt-4">
+            <h3 className="mb-1 text-xs font-medium text-muted-foreground">
+              {gt("Tasks", { $context: "a group requirement's task plan" })}
+            </h3>
+            <div className="@container/plan rounded-lg border border-border bg-card text-xs">
+              <div className="hidden grid-cols-[minmax(0,1fr)_6rem_5rem] items-center gap-2 px-2.5 py-1 text-2xs text-muted-foreground @sm/plan:grid">
                 <span>{gt("Task", { $context: "plan column" })}</span>
                 <span>{gt("Does it", { $context: "plan column" })}</span>
                 <span>{gt("Review", { $context: "plan column" })}</span>
@@ -344,8 +336,8 @@ export function LanGroupRequirementDetail({
                 />
               ))}
             </div>
-          )}
-        </section>
+          </section>
+        ) : null}
 
         <LanGroupDocLinks
           groupId={groupId}
@@ -433,7 +425,7 @@ function PlanRowView({
   return (
     <div
       className={cn(
-        "group relative grid grid-cols-[minmax(8rem,1fr)_4.5rem_5rem] items-center gap-2 border-t border-border px-2.5 py-1",
+        "group relative grid grid-cols-2 items-center gap-x-2 gap-y-1 border-t border-border px-2.5 py-2 @sm/plan:grid-cols-[minmax(0,1fr)_6rem_5rem] @sm/plan:py-1",
         row.kind === "sub" && "bg-muted/40",
       )}
     >
@@ -441,13 +433,21 @@ function PlanRowView({
         type="button"
         onClick={onOpen}
         style={{ paddingInlineStart: `${depth * 1.25}rem` }}
-        className="flex min-w-0 cursor-pointer items-center gap-1.5 py-0.5 text-left outline-none hover:underline focus-visible:underline"
+        className="col-span-full flex min-w-0 cursor-pointer items-center gap-1.5 py-0.5 text-left outline-none hover:underline focus-visible:underline @sm/plan:col-span-1"
       >
         {cells.mark !== null ? <TaskStateMark state={cells.mark} /> : null}
         {cells.title}
       </button>
-      <span className="min-w-0 truncate">{cells.who}</span>
-      <span className="min-w-0 truncate text-muted-foreground">{cells.review}</span>
+      <span className="flex min-w-0 items-center gap-1 truncate">
+        <span className="shrink-0 text-muted-foreground @sm/plan:hidden">
+          {gt("Does it", { $context: "plan column" })}
+        </span>
+        {cells.who}
+      </span>
+      <span className="min-w-0 truncate text-muted-foreground">
+        <span className="me-1 @sm/plan:hidden">{gt("Review", { $context: "plan column" })}</span>
+        <span>{cells.review}</span>
+      </span>
       <span className="invisible absolute right-1 flex justify-end rounded bg-card group-hover:visible group-focus-within:visible">
         {move !== null && row.kind === "task" && row.upAfter !== undefined ? (
           <Button

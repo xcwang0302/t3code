@@ -196,9 +196,8 @@ function PendingActions({
       setSent(true);
     } catch (error) {
       setFailure(error instanceof Error ? error.message : String(error));
-    } finally {
-      setSending(false);
     }
+    setSending(false);
   };
 
   if (!mine) {

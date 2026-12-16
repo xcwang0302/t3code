@@ -87,6 +87,10 @@ export const ensureLanGroupHostSchema = Effect.gen(function* () {
   if (!messageColumns.some((column) => column.name === "mention_spans_json")) {
     yield* sql`ALTER TABLE lan_group_messages ADD COLUMN mention_spans_json TEXT NOT NULL DEFAULT '[]'`;
   }
+  // Added later: what a message shares from a member's T3 Code.
+  if (!messageColumns.some((column) => column.name === "share_json")) {
+    yield* sql`ALTER TABLE lan_group_messages ADD COLUMN share_json TEXT`;
+  }
   yield* sql`
     CREATE INDEX IF NOT EXISTS idx_lan_group_messages_seq ON lan_group_messages (group_id, seq)
   `;

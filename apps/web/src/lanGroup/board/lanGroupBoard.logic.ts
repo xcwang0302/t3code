@@ -379,14 +379,6 @@ export function assigneeChoices(
 export const assigneeKey = (assignee: LanGroupAssignee) =>
   assignee.type === "group-ai" ? "group-ai" : `${assignee.type}:${assignee.memberId}`;
 
-/** The group's newest tasks still on the board, most recently changed first. */
-export function recentTasks(tasks: ReadonlyArray<LanGroupTask>, count: number) {
-  return tasks
-    .filter((task) => !isRemoved(task))
-    .toSorted((a, b) => b.updatedAt.localeCompare(a.updatedAt))
-    .slice(0, count);
-}
-
 /** Something on the group page that waits for me, newest first within each kind. */
 export type TodoItem =
   | {
@@ -419,12 +411,20 @@ export type TodoItem =
     }
   | { readonly kind: "action"; readonly actionId: string; readonly title: string }
   | { readonly kind: "draft"; readonly draftId: LanGroupDraftId; readonly title: string }
-  | { readonly kind: "task"; readonly taskId: LanGroupTaskId; readonly title: string };
+  | {
+      readonly kind: "task";
+      readonly taskId: LanGroupTaskId;
+      readonly title: string;
+      readonly failed?: true;
+    };
+
+const needsFailureAction = (task: LanGroupTask, me: LanGroupMemberId, ownerId: LanGroupMemberId) =>
+  currentStage(task) === "failed" && canRetry(task, me, ownerId);
 
 /**
  * What waits for me in this group: jobs my machine waits for my yes on, AI requests and task
  * changes I am asked to settle, delivered work I review, drafts I as the owner confirm, and my
- * own tasks that can start.
+ * own tasks that can start or failed rounds I can retry.
  */
 export function todoItems(
   snapshot: Pick<
@@ -519,48 +519,61 @@ export function todoItems(
         ? [{ kind: "draft", draftId: draft.id, title: draft.title }]
         : [],
     ),
-    ...open.flatMap((task): Array<TodoItem> =>
-      myTaskAction(task, snapshot.me, byId) === "complete"
+    ...open.flatMap((task): Array<TodoItem> => {
+      if (needsFailureAction(task, snapshot.me, snapshot.group.ownerMemberId)) {
+        return [{ kind: "task", taskId: task.id, title: task.title, failed: true }];
+      }
+      return myTaskAction(task, snapshot.me, byId) === "complete"
         ? [{ kind: "task", taskId: task.id, title: task.title }]
-        : [],
-    ),
+        : [];
+    }),
   ];
 }
 
-/**
- * Where a task waits for me right now: my AI's job for my yes, or my review. `key` changes with
- * each round, so a turn alerts once.
- */
+/** One alert per work or review round, regardless of progress and pull request updates. */
 export interface MyTurn {
   readonly key: string;
-  readonly kind: "approve" | "review";
-  readonly task: LanGroupTask;
+  readonly kind: "approve" | "failed" | "review";
+  readonly title: string;
+  readonly selection: LanGroupBoardSelection;
 }
 
 export function myTurns(snapshot: LanGroupSnapshot): ReadonlyArray<MyTurn> {
-  const { me } = snapshot;
+  const {
+    me,
+    group: { ownerMemberId },
+  } = snapshot;
   const byId = indexTasks(snapshot);
-  return snapshot.tasks.flatMap((task): Array<MyTurn> => {
-    if (lanGroupTaskArchived(task, byId)) return [];
-    if (
-      isAiWork(task) &&
+  const turns: MyTurn[] = [];
+  for (const task of snapshot.tasks) {
+    if (lanGroupTaskArchived(task, byId) || task.column === "done") continue;
+    const approval =
       currentStage(task) === "waiting-approval" &&
       // Taken already, it only waits for a project to work in.
       task.progress?.accepted !== true &&
-      isMyAi(task, me, snapshot.group.ownerMemberId)
-    ) {
-      return [{ key: `approve:${task.id}:${task.round}`, kind: "approve" as const, task }];
-    }
-    return myTaskAction(task, me, byId) === "review"
-      ? [
-          {
-            key: `review:${task.id}:${task.round}:${task.updatedAt}`,
-            kind: "review" as const,
-            task,
-          },
-        ]
-      : [];
-  });
+      isMyAi(task, me, ownerMemberId);
+    if (!approval && !needsFailureAction(task, me, ownerMemberId)) continue;
+    const kind = approval ? "approve" : "failed";
+    turns.push({
+      key: `${kind}:${task.id}:${task.round}`,
+      kind,
+      title: task.title,
+      selection: { type: "task", taskId: task.id },
+    });
+  }
+  for (const unit of myReviews(byId, me)) {
+    const subject =
+      unit.type === "task"
+        ? byId.tasks.get(unit.taskId)!
+        : byId.requirements.get(unit.requirementId)!;
+    turns.push({
+      key: `review:${lanGroupReviewUnitKey(unit)}:${subject.reviewRound}`,
+      kind: "review",
+      title: subject.title,
+      selection: reviewSelection(unit),
+    });
+  }
+  return turns;
 }
 
 /** "#42" from a pull request link, when the link carries its number. */
@@ -709,11 +722,6 @@ export function reviewsByCard(reviews: ReadonlyArray<OpenReview>, byId: TaskById
     append(result, card, unit);
   }
   return result;
-}
-
-/** The documents listed directly on this task or requirement. */
-export function cardDocCount(card: BoardCard): number {
-  return (card.type === "task" ? card.task : card.requirement).docLinks.length;
 }
 
 /** A rollup as the personal board's progress bar draws it. */

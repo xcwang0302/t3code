@@ -19,6 +19,7 @@ import {
   type LanGroupMessage,
   LanGroupMessageCard,
   LanGroupMessageId,
+  LanGroupShare,
   type LanGroupTaskId,
   type LanGroupCommandResult,
   LanGroupCommandResult as LanGroupCommandResultSchema,
@@ -128,6 +129,7 @@ interface MessageRow {
   readonly card_json: string | null;
   readonly attachments_json: string;
   readonly mention_spans_json: string;
+  readonly share_json: string | null;
   readonly created_at: string;
   readonly updated_at: string;
 }
@@ -159,6 +161,7 @@ const MentionsJson = Schema.fromJsonString(Schema.Array(LanGroupMention));
 const CardJson = Schema.fromJsonString(LanGroupMessageCard);
 const AttachmentsJson = Schema.fromJsonString(Schema.Array(LanGroupAttachment));
 const MentionSpansJson = Schema.fromJsonString(Schema.Array(LanGroupMentionSpan));
+const ShareJson = Schema.fromJsonString(LanGroupShare);
 const EventJson = Schema.fromJsonString(LanGroupEvent);
 const ResultJson = Schema.fromJsonString(LanGroupCommandResultSchema);
 const decodeMemberIds = Schema.decodeUnknownEffect(MemberIds);
@@ -173,6 +176,8 @@ const decodeAttachments = Schema.decodeUnknownEffect(AttachmentsJson);
 const encodeAttachments = Schema.encodeEffect(AttachmentsJson);
 const decodeMentionSpans = Schema.decodeUnknownEffect(MentionSpansJson);
 const encodeMentionSpans = Schema.encodeEffect(MentionSpansJson);
+const decodeShare = Schema.decodeUnknownEffect(ShareJson);
+const encodeShare = Schema.encodeEffect(ShareJson);
 const decodeEvent = Schema.decodeUnknownEffect(EventJson);
 const encodeEvent = Schema.encodeEffect(EventJson);
 const decodeResult = Schema.decodeUnknownEffect(ResultJson);
@@ -435,6 +440,7 @@ const make = Effect.gen(function* () {
       card: row.card_json === null ? null : yield* decodeCard(row.card_json),
       ...(attachments.length === 0 ? {} : { attachments }),
       ...(mentionSpans.length === 0 ? {} : { mentionSpans }),
+      ...(row.share_json === null ? {} : { share: yield* decodeShare(row.share_json) }),
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     } satisfies LanGroupMessage;
@@ -654,6 +660,7 @@ const make = Effect.gen(function* () {
             card: input.card ?? null,
             ...(attachments.length === 0 ? {} : { attachments }),
             ...(mentionSpans.length === 0 ? {} : { mentionSpans }),
+            ...(input.share === undefined ? {} : { share: input.share }),
             createdAt: now,
             updatedAt: now,
           };
@@ -671,6 +678,7 @@ const make = Effect.gen(function* () {
               card_key: message.card === null ? null : cardKey(message.card),
               attachments_json: yield* encodeAttachments(attachments),
               mention_spans_json: yield* encodeMentionSpans(mentionSpans),
+              share_json: input.share === undefined ? null : yield* encodeShare(input.share),
               created_at: now,
               updated_at: now,
             })}

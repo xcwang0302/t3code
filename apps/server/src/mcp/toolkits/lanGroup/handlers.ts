@@ -1,8 +1,13 @@
 import {
+  LanGroupRequestId,
   OrchestratorMcpFailure,
   type LanGroupAssignee,
+  type LanGroupAttachmentId,
+  type LanGroupCommand,
   type LanGroupId,
   type LanGroupMember,
+  type LanGroupRequirementId,
+  type LanGroupSnapshot,
   type LanGroupTaskChange,
 } from "@t3tools/contracts";
 import * as Digest from "effect/crypto/Digest";
@@ -12,29 +17,144 @@ import * as Hex from "effect/encoding/Hex";
 import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
 
-import { LanGroupJobThreads } from "../../../lanGroup/ai/jobThreads.ts";
+import {
+  LAN_GROUP_JOB_THREAD_PREFIX,
+  LanGroupJobThreads,
+} from "../../../lanGroup/ai/jobThreads.ts";
+import { actorName } from "../../../lanGroup/ai/logic.ts";
 import { LanGroupClient } from "../../../lanGroup/ports/LanGroupClient.ts";
 import { LanGroupUplink } from "../../../lanGroup/ports/LanGroupUplink.ts";
+import { threadWorkspaceRoot } from "../../../project/threadWorkspaceRoot.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
+import { loadCaller } from "../../threadAccess.ts";
+import { readSharedFiles } from "./sharedFiles.ts";
 import { LanGroupToolkit } from "./tools.ts";
 
 const refuse = (message: string) =>
   new OrchestratorMcpFailure({ code: "invalid_request", message });
 
-const MEMBERS_WAIT = Duration.seconds(10);
+const GROUP_WAIT = Duration.seconds(10);
+const unreachable = () => refuse("The group cannot be reached now. Try again later.");
 
-/** The group's members as this machine sees the group now. */
-const membersOf = Effect.fn("mcp.lanGroupMembers")(function* (groupId: LanGroupId) {
+/** The group as this machine sees it now. */
+const snapshotOf = Effect.fn("mcp.lanGroupSnapshot")(function* (groupId: LanGroupId) {
   const client = yield* LanGroupClient;
   const head = yield* client.subscribe({ groupId }).pipe(
     Stream.filter((item) => item.type === "snapshot"),
-    Stream.map((item) => item.snapshot.members),
+    Stream.map((item) => item.snapshot),
     Stream.runHead,
-    Effect.timeout(MEMBERS_WAIT),
-    Effect.mapError(() => refuse("The group cannot be reached now. Try again later.")),
+    Effect.timeout(GROUP_WAIT),
+    Effect.mapError(unreachable),
   );
-  return Option.getOrElse(head, (): ReadonlyArray<LanGroupMember> => []);
+  return Option.getOrNull(head);
+});
+
+/** The group's members as this machine sees the group now. */
+const membersOf = Effect.fn("mcp.lanGroupMembers")(function* (groupId: LanGroupId) {
+  const snapshot = yield* snapshotOf(groupId);
+  return snapshot?.members ?? ([] as ReadonlyArray<LanGroupMember>);
+});
+
+/**
+ * The group a call is about. A group task's thread keeps to its own group, and its group AI's
+ * thread does not post: that would show as the owner's AI. Other threads: the group named, else
+ * this machine's only one.
+ */
+const resolveGroup = Effect.fn("mcp.lanGroupResolveGroup")(function* (
+  named: string | undefined,
+  use: "read" | "post",
+) {
+  const scope = yield* McpInvocationContext.McpInvocationContext;
+  const threadId = scope.thread?.threadId;
+  const job =
+    threadId === undefined ? null : yield* (yield* LanGroupJobThreads).runningJob(threadId);
+  if (job !== null) {
+    if (use === "post" && job.ai.type === "group-ai") {
+      return yield* refuse("The group AI reports through its task, not as a message.");
+    }
+    if (
+      named !== undefined &&
+      named !== job.groupId &&
+      named.toLowerCase() !== job.groupName.toLowerCase()
+    ) {
+      return yield* refuse(`A group task's thread keeps to its own group, ${job.groupName}.`);
+    }
+    return job.groupId;
+  }
+  if (threadId?.startsWith(LAN_GROUP_JOB_THREAD_PREFIX)) {
+    return yield* refuse("This group job is no longer running.");
+  }
+  const client = yield* LanGroupClient;
+  const listed = yield* client
+    .list()
+    .pipe(Stream.runHead, Effect.timeout(GROUP_WAIT), Effect.mapError(unreachable));
+  const groups = Option.isSome(listed) ? listed.value.groups : [];
+  const names = groups.map((group) => `${group.name} (id: ${group.groupId})`).join(", ");
+  if (named !== undefined) {
+    const wanted = named.toLowerCase();
+    const byId = groups.find((group) => group.groupId === named);
+    const byName = groups.filter((group) => group.name.trim().toLowerCase() === wanted);
+    if (byId === undefined && byName.length > 1) {
+      return yield* refuse(`Several groups are called "${named}". Use the group's id.`);
+    }
+    const found = byId ?? byName[0];
+    if (found !== undefined) return found.groupId;
+    return yield* refuse(
+      groups.length === 0
+        ? "This machine is in no LAN group."
+        : `This machine is in no group "${named}". Groups: ${names}.`,
+    );
+  }
+  const only = groups.length === 1 ? groups[0] : undefined;
+  if (only !== undefined) return only.groupId;
+  return yield* refuse(
+    groups.length === 0
+      ? "This machine is in no LAN group."
+      : `Say which group in \`group\`. Groups: ${names}.`,
+  );
+});
+
+/** A requirement on the group's board, by id or by its title. */
+const resolveRequirement = Effect.fn("mcp.lanGroupRequirement")(function* (
+  snapshot: LanGroupSnapshot,
+  named: string,
+) {
+  const wanted = named.toLowerCase();
+  const active = snapshot.requirements.filter((requirement) => requirement.archivedAt === null);
+  const byId = active.find((requirement) => requirement.id === named);
+  const byTitle = active.filter((requirement) => requirement.title.trim().toLowerCase() === wanted);
+  if (byId === undefined && byTitle.length > 1) {
+    return yield* refuse(`Several requirements are called "${named}". Use the requirement's id.`);
+  }
+  const found = byId ?? byTitle[0];
+  if (found !== undefined) return found.id;
+  const open = active
+    .slice(0, 30)
+    .map((requirement) => `${requirement.title} (id: ${requirement.id})`);
+  return yield* refuse(
+    `No requirement "${named}" on the group's board.${open.length === 0 ? "" : ` Requirements: ${open.join(", ")}.`}`,
+  );
+});
+
+/** The files a thread shares, read from its own workspace; only a full-access thread may. */
+const filesToShare = Effect.fn("mcp.lanGroupFilesToShare")(function* (
+  paths: ReadonlyArray<string>,
+) {
+  const scope = yield* McpInvocationContext.McpInvocationContext;
+  const { thread } = yield* McpInvocationContext.requireThreadScope(scope, "Sharing files");
+  // The server reads the files for the caller, so only a thread that reads without asking may.
+  const { limits } = yield* loadCaller();
+  if (limits.runtimeMode !== "full-access") {
+    return yield* new OrchestratorMcpFailure({
+      code: "capability_denied",
+      message:
+        "Only a full-access thread may share files. Put what matters in `text`, or ask the user to attach the files in the group.",
+    });
+  }
+  const root = yield* threadWorkspaceRoot(thread.threadId);
+  if (root === undefined) return yield* refuse("This thread has no workspace to share from.");
+  return yield* readSharedFiles(root, paths);
 });
 
 type Target =
@@ -192,5 +312,101 @@ export const layer = McpToolAccess.toLayer(LanGroupToolkit, {
         .pipe(Effect.mapError((error) => refuse(error.message)));
       return {};
     }),
+  ),
+  lan_group_read_messages: McpToolAccess.readsAsCaller((input) =>
+    Effect.gen(function* () {
+      const groupId = yield* resolveGroup(input.group, "read");
+      const snapshot = yield* snapshotOf(groupId);
+      if (snapshot === null) return yield* unreachable();
+      const messages = snapshot.messages.slice(-(input.limit ?? 50)).map((message) => {
+        const files = (message.attachments ?? []).map((attachment) => attachment.name);
+        return {
+          id: message.id,
+          seq: message.seq,
+          author: actorName(message.author, snapshot.members),
+          text: message.text,
+          ...(files.length === 0 ? {} : { files }),
+          ...(message.share === undefined
+            ? {}
+            : { shared: { kind: message.share.kind, title: message.share.title } }),
+          ...(message.replyTo === null ? {} : { replyTo: message.replyTo }),
+          createdAt: message.createdAt,
+        };
+      });
+      return { group: { id: snapshot.group.id, name: snapshot.group.name }, messages };
+    }),
+  ),
+  lan_group_send_message: McpToolAccess.writes(
+    (input) =>
+      Effect.gen(function* () {
+        const groupId = yield* resolveGroup(input.group, "post");
+        let requirementId: LanGroupRequirementId | undefined;
+        if (input.requirement !== undefined) {
+          const snapshot = yield* snapshotOf(groupId);
+          if (snapshot === null) return yield* unreachable();
+          requirementId = yield* resolveRequirement(snapshot, input.requirement);
+        }
+        const files = input.files === undefined ? [] : yield* filesToShare(input.files);
+        const scope = yield* McpInvocationContext.McpInvocationContext;
+        const { thread } = yield* McpInvocationContext.requireThreadScope(
+          scope,
+          "Posting to a group",
+        );
+        const { callId, made } = yield* callIdOf(thread.threadId, [
+          scope.requestNamespace,
+          thread.threadId,
+          groupId,
+          requirementId,
+          input.title,
+          input.text,
+          files,
+        ]);
+        const client = yield* LanGroupClient;
+        const sendCommand = (command: LanGroupCommand, step: string) =>
+          client
+            .command({
+              groupId,
+              command,
+              requestId: LanGroupRequestId.make(`share:${callId}:${step}`),
+            })
+            .pipe(Effect.mapError((error) => refuse(error.message)));
+        const attachmentIds: Array<LanGroupAttachmentId> = [];
+        for (const file of files) {
+          const uploaded = yield* sendCommand(
+            {
+              type: "attachment.upload",
+              ...file,
+              purpose: "message",
+            },
+            String(attachmentIds.length),
+          );
+          if (uploaded.attachmentId === undefined) {
+            return yield* refuse(`The group did not take ${file.name}.`);
+          }
+          attachmentIds.push(uploaded.attachmentId);
+        }
+        const result = yield* sendCommand(
+          {
+            type: "message.send",
+            text: input.text,
+            mentions: [],
+            replyTo: null,
+            ...(attachmentIds.length === 0 ? {} : { attachmentIds }),
+            share: {
+              kind: attachmentIds.length === 0 ? "summary" : "files",
+              title: input.title,
+              ...(requirementId === undefined ? {} : { requirementId }),
+            },
+            fromMyAi: true,
+          },
+          "message",
+        );
+        if (result.messageId === undefined) {
+          return yield* refuse("The group did not take the message.");
+        }
+        yield* made;
+        return { messageId: result.messageId };
+      }),
+    { refusal: "post to this machine's LAN groups" },
   ),
 });

@@ -16,6 +16,7 @@ import type {
 } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
+import { groupSnapshot } from "../ai/jobRequests.testkit";
 import {
   archivedEntries,
   assigneeChoices,
@@ -39,7 +40,6 @@ import {
   planRows,
   pullRequestNumber,
   myTurns,
-  recentTasks,
   settlesReviewInStead,
   taskNumbers,
   taskChangeAccess,
@@ -432,6 +432,18 @@ describe("group board view", () => {
     expect(todoItems(snapshot, [])).toEqual([
       { kind: "whole-review", requirementId: SUB, title: "导出支持 Excel · 导出功能" },
     ]);
+    expect(myTurns({ ...snapshot, tasks: [code, notes] })).toEqual([]);
+    const turns = myTurns(snapshot);
+    expect(turns).toMatchObject([
+      { kind: "review", title: sub.title, selection: { type: "review", requirementId: SUB } },
+    ]);
+    expect(myTurns({ ...snapshot, tasks: [delivered, { ...code, updatedAt: "later" }] })).toEqual(
+      turns,
+    );
+    const nextRound = { ...sub, reviewRound: sub.reviewRound + 1 };
+    expect(myTurns({ ...snapshot, requirements: [...requirements, nextRound] })[0]?.key).not.toBe(
+      turns[0]!.key,
+    );
   });
 
   it("lets a review's requester or the owner settle it for its AI or a reviewer who left", () => {
@@ -764,7 +776,6 @@ describe("group board view", () => {
     expect(todoItems({ ...snapshot, me: ZHANGSAN }, [])).toEqual([
       { kind: "draft", draftId: "draft-1", title: "CSV samples" },
     ]);
-    expect(recentTasks(snapshot.tasks, 2).map((entry) => entry.id)).toEqual([mine.id, T1]);
   });
 
   it("resolves a review job to the requirement and uses its review round and AI", () => {
@@ -904,10 +915,16 @@ describe("group board view", () => {
       inviteUrl: null,
     } satisfies LanGroupSnapshot;
     // 李四 runs the AI that waits, and reviews the release.
-    expect(myTurns(snapshot).map((turn) => [turn.kind, turn.task.id])).toEqual([
-      ["approve", T3],
-      ["review", T4],
+    expect(myTurns(snapshot)).toMatchObject([
+      { kind: "approve", selection: { type: "task", taskId: T3 } },
+      { kind: "review", selection: { type: "task", taskId: T4 } },
     ]);
+    const review = myTurns(snapshot)[1]!;
+    const updated = { ...atReview, updatedAt: "later" };
+    expect(myTurns({ ...snapshot, tasks: [updated] })).toEqual([review]);
+    expect(myTurns({ ...snapshot, tasks: [{ ...updated, reviewRound: 1 }] })[0]?.key).not.toBe(
+      review.key,
+    );
     expect(myTurns({ ...snapshot, me: XIAOWANG })).toEqual([]);
     // Taken already and only waiting for a project: nothing for me to accept.
     const taken = { ...waiting, progress: { ...waiting.progress, accepted: true } };
@@ -917,5 +934,30 @@ describe("group board view", () => {
       tasks: [{ ...waiting, round: 1, progress: { ...waiting.progress, round: 1 } }],
     });
     expect(next[0]?.key).not.toBe(myTurns(snapshot)[0]?.key);
+  });
+
+  it("only gives a failed round to people who can act on it, until retried or archived", () => {
+    const failed = { ...board02[2]!, column: "todo" as const, progress: failedRound(0) };
+    const snapshot = groupSnapshot({ me: LISI, tasks: [failed], requirements, jobRequests: [] });
+    for (const me of [LISI, ZHANGSAN]) {
+      expect(myTurns({ ...snapshot, me })).toMatchObject([
+        { kind: "failed", title: failed.title, selection: { type: "task", taskId: T3 } },
+      ]);
+      expect(todoItems({ ...snapshot, me }, [])).toEqual([
+        { kind: "task", taskId: T3, title: failed.title, failed: true },
+      ]);
+    }
+    for (const quiet of [
+      { ...snapshot, me: XIAOWANG },
+      { ...snapshot, tasks: [{ ...failed, round: 1 }] },
+      { ...snapshot, requirements: [{ ...requirements[0]!, archivedAt: failed.updatedAt }] },
+      {
+        ...snapshot,
+        tasks: [{ ...failed, progress: { ...failed.progress, stage: "declined" as const } }],
+      },
+    ]) {
+      expect(myTurns(quiet)).toEqual([]);
+      expect(todoItems(quiet, [])).toEqual([]);
+    }
   });
 });

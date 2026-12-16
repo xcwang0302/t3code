@@ -123,9 +123,8 @@ export function LanGroupTaskActions({
       setReason("");
     } catch (error) {
       setFailure(error instanceof Error ? error.message : String(error));
-    } finally {
-      setSaving(false);
     }
+    setSaving(false);
   };
   const send = (command: LanGroupCommand, done: string) =>
     run(() => sendLanGroupCommand(groupId, command), done);

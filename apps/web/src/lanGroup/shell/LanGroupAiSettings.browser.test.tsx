@@ -109,6 +109,7 @@ function fakeClient(who: "zhangsan" | "lisi") {
     [Symbol.dispose]: () => {
       setLanGroupClientForTesting(null);
       localStorage.removeItem("t3code:lan-group:mentions-only");
+      localStorage.removeItem("t3code:lan-group:all-messages");
     },
   };
 }
@@ -171,6 +172,7 @@ describe("LanGroupSettingsTab", () => {
   it("sets what my AI uses in this group, keeping my other settings and groups", async () => {
     using client = fakeClient("lisi");
     await using _screen = await render(<SettingsTab surface="app" />);
+    await page.getByText("Advanced settings").click();
     const mine = page.getByRole("region", { name: "My AI in this group" });
     await expect
       .element(mine.getByText("No project yet. Tasks for your AI wait until one is set."))
@@ -219,8 +221,12 @@ describe("LanGroupSettingsTab", () => {
     );
     expect(client.saved()?.autoAcceptFrom).toHaveLength(1);
 
-    await page.getByRole("switch", { name: "Only alert me when I'm @-mentioned" }).click();
-    expect(JSON.parse(localStorage.getItem("t3code:lan-group:mentions-only") ?? "[]")).toEqual([
+    const alerts = page.getByRole("switch", {
+      name: "Only notify me about mentions and actions I need to take",
+    });
+    await expect.element(alerts).toBeChecked();
+    await alerts.click();
+    expect(JSON.parse(localStorage.getItem("t3code:lan-group:all-messages") ?? "[]")).toEqual([
       GROUP,
     ]);
   });
@@ -228,6 +234,7 @@ describe("LanGroupSettingsTab", () => {
   it("lets the owner pick the group AI's model and whose AI may hand it work", async () => {
     using client = fakeClient("zhangsan");
     await using _screen = await render(<SettingsTab surface="app" />);
+    await page.getByText("Advanced settings").click();
     const groupAi = page.getByRole("region", { name: "Group AI" });
     await expect
       .element(groupAi.getByRole("button", { name: "Group AI model" }))
@@ -250,7 +257,11 @@ describe("LanGroupSettingsTab", () => {
     using client = fakeClient("zhangsan");
     await using screen = await render(<SettingsTab surface="browser" />);
     await expect
-      .element(page.getByRole("switch", { name: "Only alert me when I'm @-mentioned" }))
+      .element(
+        page.getByRole("switch", {
+          name: "Only notify me about mentions and actions I need to take",
+        }),
+      )
       .toBeVisible();
     expect(screen.getByRole("region", { name: "My AI in this group" }).query()).toBeNull();
     expect(page.getByRole("button", { name: "Group AI model" }).query()).toBeNull();
