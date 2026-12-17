@@ -535,6 +535,7 @@ it.live("a desktop member joins over the pinned TLS port and messages flow both 
         mentions: [],
         replyTo: null,
         fromMyAi: true,
+        view: { kind: "report", period: "today" },
       });
       const conclusion = yield* waitFor(
         hostItems,
@@ -544,6 +545,79 @@ it.live("a desktop member joins over the pinned TLS port and messages flow both 
       const memberId = LanGroupMemberId.make((yield* memberCredential(member, groupId)).member_id);
       assert(conclusion.type === "event" && conclusion.envelope.event.type === "message.upserted");
       expect(conclusion.envelope.event.message.author).toEqual({ type: "member-ai", memberId });
+      expect(conclusion.envelope.event.message.assistant).toEqual({
+        kind: "report",
+        period: "today",
+        requesterId: memberId,
+      });
+      const reportId = conclusion.envelope.event.message.id;
+      expect((yield* host.bus.getMessage(groupId, reportId))?.assistant?.kind).toBe("report");
+      const plain = {
+        type: "message.send" as const,
+        text: "Show progress",
+        mentions: [],
+        replyTo: null,
+      };
+      expect(
+        (yield* send(member, groupId, { ...plain, view: { kind: "board" } }).pipe(Effect.flip))
+          .code,
+      ).toBe("forbidden");
+      expect(
+        (yield* send(member, groupId, {
+          ...plain,
+          fromMyAi: true,
+          view: { kind: "flow", requirementId: LanGroupRequirementId.make("unknown") },
+        }).pipe(Effect.flip)).code,
+      ).toBe("invalid");
+    }),
+  ),
+);
+
+it.live("keeps pinned materials separate from unread messages and checks their author", () =>
+  withNodes(({ host, member, groupId, invite }) =>
+    Effect.gen(function* () {
+      yield* joinMember(member, invite);
+      const memberItems = yield* collect(member.client.subscribe({ groupId }));
+      yield* waitFor(
+        memberItems,
+        "connected",
+        (item) => item.type === "connection" && item.state === "connected",
+      );
+      const material = yield* say(host, groupId, "Decisions from today's discussion");
+      assert(material.messageId);
+      const pin = { type: "message.pin" as const, messageId: material.messageId, pinned: true };
+      expect((yield* send(member, groupId, pin).pipe(Effect.flip)).code).toBe("forbidden");
+      yield* send(host, groupId, pin);
+      yield* waitFor(
+        memberItems,
+        "pin",
+        (item) =>
+          item.type === "event" &&
+          item.envelope.event.type === "message.pinned" &&
+          item.envelope.event.pinned,
+      );
+      const stream = yield* collect(member.client.subscribe({ groupId }));
+      const view = yield* waitFor(stream, "pinned snapshot", (item) => item.type === "snapshot");
+      assert(view.type === "snapshot");
+      expect(view.snapshot.pinnedMessages?.map((m) => m.id)).toEqual([material.messageId]);
+      expect(view.snapshot.messages.filter((m) => m.id === material.messageId)).toHaveLength(1);
+      yield* send(host, groupId, { ...pin, pinned: false });
+      yield* waitFor(
+        memberItems,
+        "unpin",
+        (item) =>
+          item.type === "event" &&
+          item.envelope.event.type === "message.pinned" &&
+          !item.envelope.event.pinned,
+      );
+      const after = yield* collect(host.client.subscribe({ groupId }));
+      const unpinned = yield* waitFor(
+        after,
+        "unpinned snapshot",
+        (item) => item.type === "snapshot",
+      );
+      assert(unpinned.type === "snapshot");
+      expect(unpinned.snapshot.pinnedMessages ?? []).toEqual([]);
     }),
   ),
 );

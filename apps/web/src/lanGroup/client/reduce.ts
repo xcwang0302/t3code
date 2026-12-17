@@ -1,3 +1,4 @@
+import { updateGroupPins } from "@t3tools/contracts";
 import type {
   LanGroupConnectionState,
   LanGroupMemberId,
@@ -62,6 +63,14 @@ export function applyLanGroupStreamItem(
       return {
         ...state,
         snapshot: { ...next, messages: upsertBy(next.messages, event.message).toSorted(bySeq) },
+      };
+    case "message.pinned":
+      return {
+        ...state,
+        snapshot: {
+          ...next,
+          pinnedMessages: updateGroupPins(next.pinnedMessages, event.message, event.pinned),
+        },
       };
     case "requirement.upserted":
       return {

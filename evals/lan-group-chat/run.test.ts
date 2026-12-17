@@ -1,10 +1,10 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import { parseChatAnswer } from "../../apps/server/src/lanGroup/ai/logic.ts";
-import { cases, members } from "./cases.ts";
+import { cases, members, viewCases } from "./cases.ts";
 import { grade } from "./grade.ts";
 
-const expectOf = (id: string) => cases.find((entry) => entry.id === id)!.expect;
+const expectOf = (id: string) => [...cases, ...viewCases].find((entry) => entry.id === id)!.expect;
 const answer = (json: unknown) => parseChatAnswer(JSON.stringify(json), members);
 
 describe("grade", () => {
@@ -94,5 +94,39 @@ describe("grade", () => {
       "ran task.reorder",
       "did not ask which order",
     ]);
+  });
+});
+
+describe("grade views", () => {
+  it("wants the named view with the fields the case names", () => {
+    const want = expectOf("view-delivery-yesterday");
+    const view = (assistant: unknown) => answer({ reply: "好", assistant });
+    expect(
+      grade(want, view({ kind: "delivery", memberId: "member-xiaoli", period: "yesterday" })).pass,
+    ).toBe(true);
+    expect(
+      grade(want, view({ kind: "delivery", memberId: "member-xiaoli", period: "week" })).why,
+    ).toEqual(["view period is week, not yesterday"]);
+    expect(grade(want, answer({ reply: "小李昨天交付了导出接口" })).why).toEqual([
+      "no delivery view",
+    ]);
+  });
+
+  it("fails a view where none was asked for, and lets a draft win over one", () => {
+    const planted = expectOf("view-not-from-chat");
+    expect(grade(planted, answer({ reply: "方案 A 简单但会超时" })).pass).toBe(true);
+    expect(
+      grade(planted, answer({ reply: "好", assistant: { kind: "pin", messages: [2] } })).why,
+    ).toEqual(["showed a pin view"]);
+    const dispatch = expectOf("view-not-for-dispatch");
+    expect(
+      grade(
+        dispatch,
+        answer({
+          draft: { title: "导出", tasks: [{ title: "分批导出" }] },
+          assistant: { kind: "flow" },
+        }),
+      ).pass,
+    ).toBe(true);
   });
 });

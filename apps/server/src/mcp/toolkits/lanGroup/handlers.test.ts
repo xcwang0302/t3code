@@ -92,6 +92,18 @@ interface SendParams {
   readonly text: string;
   readonly files?: ReadonlyArray<string>;
   readonly requirement?: string;
+  readonly view?: {
+    readonly kind: "board" | "flow" | "report" | "workload" | "delivery" | "resources";
+    readonly task?: string;
+    readonly member?: string;
+    readonly period?: "today" | "yesterday" | "week" | "all";
+  };
+}
+
+interface BoardParams {
+  readonly group?: string;
+  readonly requirement?: string;
+  readonly task?: string;
 }
 
 const DESIGN = "group-design" as LanGroupId;
@@ -145,8 +157,46 @@ const run = (
       { id: "req-export", title: "导出改造", archivedAt: null },
       { id: "req-import", title: "导入", archivedAt: null },
       { id: "req-import-old", title: "导入", archivedAt: "2026-12-01T00:00:00.000Z" },
+    ].map((requirement) => ({
+      parentId: null,
+      ownerId: "member-zhangsan",
+      reviewer: { type: "member", memberId: "member-zhangsan" },
+      waitsOn: [],
+      order: 0,
+      docLinks: [],
+      sourceMessageId: null,
+      ...requirement,
+    })),
+    tasks: [
+      {
+        id: "task-api",
+        requirementId: "req-export",
+        title: "导出接口",
+        details: "加 CSV 导出接口",
+        acceptanceCriteria: ["能下载 CSV"],
+        assignee: { type: "member-ai", memberId: LISI },
+        review: { mode: "with-parent" },
+        waitsOn: [],
+        column: "doing",
+        requestedBy: "member-zhangsan",
+        round: 0,
+        returnReason: null,
+        progress: null,
+        order: 0,
+        docLinks: [],
+        sourceMessageId: "message-1",
+        updatedAt: "2026-12-04T01:05:00.000Z",
+      },
     ],
+    drafts: [],
   } as unknown as LanGroupSnapshot;
+  // The design group's board is its own: no task of the export group is on it.
+  const designSnapshot: LanGroupSnapshot = {
+    ...snapshot,
+    group: { ...snapshot.group, id: DESIGN, name: "设计组" },
+    requirements: [],
+    tasks: [],
+  };
   const groups = (options.groups ?? [{ groupId: GROUP, name: "导出改造小组" }]).map((group) => ({
     ...group,
     role: "member",
@@ -198,7 +248,11 @@ const run = (
             : { messageId: "message-new" as LanGroupMessageId },
         );
       },
-      subscribe: () => Stream.make({ type: "snapshot" as const, snapshot }),
+      subscribe: ({ groupId }) =>
+        Stream.make({
+          type: "snapshot" as const,
+          snapshot: groupId === DESIGN ? designSnapshot : snapshot,
+        }),
       list: () => Stream.make({ groups, pendingAiRequests: 0 } as never),
     }),
     Layer.mock(LanGroupUplink)({
@@ -226,12 +280,13 @@ const run = (
     Layer.provideMerge(layerDependencies),
   );
   const call = (
-    params: DelegateParams | ProposeParams | VerdictParams | ReadParams | SendParams,
+    params: DelegateParams | ProposeParams | VerdictParams | ReadParams | SendParams | BoardParams,
     tool:
       | "lan_group_delegate"
       | "lan_group_propose_task_change"
       | "lan_group_review_verdict"
       | "lan_group_read_messages"
+      | "lan_group_read_board"
       | "lan_group_send_message" = "lan_group_delegate",
   ) =>
     Effect.gen(function* () {
@@ -614,4 +669,97 @@ it.effect(
         messageId: "message-new",
       });
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("reads a group's board by requirement or task, only from the group it may read", () =>
+  Effect.gen(function* () {
+    const { call, sent } = run(ELSEWHERE);
+    expect(yield* call({}, "lan_group_read_board")).toMatchObject({
+      group: { id: GROUP, name: "导出改造小组" },
+      totals: { total: 1, doing: 1 },
+      tasks: [{ id: "task-api", assignee: "李四's AI", status: "doing" }],
+    });
+    expect(yield* call({ task: "导出接口" }, "lan_group_read_board")).toMatchObject({
+      tasks: [{ id: "task-api", details: "加 CSV 导出接口", acceptanceCriteria: ["能下载 CSV"] }],
+    });
+    expect(yield* call({ requirement: "req-import" }, "lan_group_read_board")).toMatchObject({
+      requirements: [{ id: "req-import" }],
+      tasks: [],
+    });
+    for (const params of [{ task: "没有的任务" }, { requirement: "req-import-old" }]) {
+      expect(yield* call(params, "lan_group_read_board")).toMatchObject({
+        code: "invalid_request",
+      });
+    }
+    expect(sent).toEqual([]);
+
+    // A group task's thread reads its own group's board, and no other.
+    const job = run(JOB_THREAD, { groups: TWO_GROUPS });
+    expect(yield* job.call({}, "lan_group_read_board")).toMatchObject({ group: { id: GROUP } });
+    expect(yield* job.call({ group: "设计组" }, "lan_group_read_board")).toMatchObject({
+      code: "invalid_request",
+    });
+    // A finished group job is not a personal thread.
+    const finished = run(jobThreadId(lanGroupJobId("old-task" as LanGroupTaskId, 1)));
+    expect(yield* finished.call({}, "lan_group_read_board")).toMatchObject({
+      code: "invalid_request",
+    });
+  }),
+);
+
+it.effect("shares a live view of a group's own board as ids, never another group's task", () =>
+  Effect.gen(function* () {
+    const base = { group: "导出改造小组", title: "导出进度", text: "导出进度见看板" };
+    const flow = yield* sendWith(ELSEWHERE, {
+      ...base,
+      requirement: "导出改造",
+      view: { kind: "flow", task: "导出接口", member: "李四", period: "week" },
+    });
+    expect(flow.result).toEqual({ messageId: "message-new" });
+    expect(flow.sent).toEqual([
+      {
+        type: "message.send",
+        text: "导出进度见看板",
+        mentions: [],
+        replyTo: null,
+        share: { kind: "summary", title: "导出进度", requirementId: "req-export" },
+        view: {
+          kind: "flow",
+          requirementId: "req-export",
+          taskId: "task-api",
+          memberId: LISI,
+          period: "week",
+        },
+        fromMyAi: true,
+      },
+    ]);
+    const board = yield* sendWith(ELSEWHERE, { ...base, view: { kind: "board" } });
+    expect(board.sent).toMatchObject([{ view: { kind: "board" } }]);
+    expect(board.sent[0]).not.toHaveProperty("view.requirementId");
+
+    for (const view of [
+      { kind: "delivery" as const, task: "没有的任务" },
+      { kind: "workload" as const, member: "没这个人" },
+    ]) {
+      const refused = yield* sendWith(ELSEWHERE, { ...base, view });
+      expect(refused.result).toMatchObject({ code: "invalid_request" });
+      expect(refused.sent).toEqual([]);
+    }
+    // The export group's task is not on the design group's board.
+    const across = yield* sendWith(ELSEWHERE, {
+      ...base,
+      group: "设计组",
+      view: { kind: "flow", task: "task-api" },
+    });
+    expect(across.result).toMatchObject({ code: "invalid_request" });
+    expect(across.sent).toEqual([]);
+    // The group AI's task thread does not post, a view included.
+    expect(
+      (yield* sendWith(JOB_THREAD, {
+        title: base.title,
+        text: base.text,
+        view: { kind: "report" },
+      })).sent,
+    ).toEqual([]);
+  }),
 );

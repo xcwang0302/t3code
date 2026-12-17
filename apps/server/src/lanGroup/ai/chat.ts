@@ -28,6 +28,12 @@ import { LanGroupBoard } from "../ports/LanGroupBoard.ts";
 import { type LanGroupAttachmentData, LanGroupBus } from "../ports/LanGroupBus.ts";
 import { LanGroupUplink } from "../ports/LanGroupUplink.ts";
 import type { makeAiActions } from "./actions.ts";
+import {
+  type AssistantContext,
+  assistantCommand,
+  assistantFromModel,
+  type AssistantOutcome,
+} from "./assistant.ts";
 import { LanGroupAiBackground } from "./background.ts";
 import { feishuLinks, type LarkDoc, LarkDocs } from "./larkDocs.ts";
 import {
@@ -89,7 +95,8 @@ function requirementsAsked(
 
 /**
  * The group AI in the chat, on the host. It answers only a person who @-ed it: a reply, a task
- * draft when they asked for work, or board changes made as them through `actions`. Nothing else in
+ * draft when they asked for work, board changes made as them through `actions`, or a view for them
+ * (`assistant.ts`) that shows or proposes and changes nothing. Nothing else in
  * the chat creates tasks.
  */
 export const makeChat = Effect.fn("LanGroupAiChat.make")(function* (
@@ -213,6 +220,18 @@ export const makeChat = Effect.fn("LanGroupAiChat.make")(function* (
     const reply = message.replyTo === null ? null : yield* bus.getMessage(groupId, message.replyTo);
     const card = reply?.card;
     const target = card?.type === "task-draft" ? card.draftId : null;
+    const context: AssistantContext = {
+      requesterId: authorId,
+      members,
+      requirements: snapshot.requirements,
+      tasks: snapshot.tasks,
+      history,
+      message,
+      repliedTo: reply,
+    };
+    // Common requests need no model; a reply to a draft card is about that draft.
+    const shortcut = target === null ? assistantCommand(context) : null;
+    if (shortcut !== null) return { shortcut };
     const drafts = snapshot.drafts
       .filter(
         (draft) =>
@@ -285,10 +304,11 @@ export const makeChat = Effect.fn("LanGroupAiChat.make")(function* (
             drafts,
             docs,
             target,
+            context,
           };
       }
     }
-    return { answer, history, drafts, docs, target: editing };
+    return { answer, history, drafts, docs, target: editing, context };
   });
 
   /** The stretch of chat a draft says it summarised, when those messages exist. */
@@ -369,10 +389,30 @@ export const makeChat = Effect.fn("LanGroupAiChat.make")(function* (
         ),
         Effect.asVoid,
       );
+    const show = (outcome: AssistantOutcome) =>
+      bus.postMessage(groupId, {
+        author,
+        text: outcome.text,
+        replyTo: message.id,
+        ...(outcome.type === "show" ? { assistant: outcome.view } : {}),
+      });
     const asked = yield* askAbout(group, message, authorId, members).pipe(Effect.result);
     if (asked._tag === "Failure") return yield* sorry(asked.failure);
     if (asked.success === null) return;
+    if ("shortcut" in asked.success) {
+      yield* show(asked.success.shortcut);
+      return;
+    }
     const { reply: generatedReply, draft, operations, orderQuestion } = asked.success.answer;
+    const suggested = asked.success.answer.assistant;
+    const view =
+      suggested === null || asked.success.target !== null
+        ? null
+        : assistantFromModel(suggested, asked.success.context);
+    if (view !== null) {
+      yield* show(view);
+      return;
+    }
     const reply = asked.success.docs.some((doc) => doc.ok)
       ? [generatedReply, "文档由群主的飞书账号读取。"].filter(Boolean).join("\n")
       : generatedReply;

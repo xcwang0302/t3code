@@ -1673,7 +1673,7 @@ export const layerMilestoneEvents = Layer.effectDiscard(
   Layer.provide(layerWebhookTransport),
 );
 
-/** Outside layerTools: only threads working on a LAN group task list it. */
+/** Personal threads can query and share group views. Job-only tools have their own visibility guards. */
 const layerLanGroupToolkit = toolkitRegistration(LanGroupToolkit, LanGroupHandlers.layer);
 
 export const layer = layerMcpTransport(

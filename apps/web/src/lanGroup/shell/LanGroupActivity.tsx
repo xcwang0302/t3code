@@ -5,7 +5,7 @@ import {
   lanGroupBoardIndex,
   lanGroupRequirementPath,
 } from "@t3tools/contracts";
-import { T, useGT, useMessages } from "gt-react";
+import { T, useGT, useLocale, useMessages } from "gt-react";
 import { ChevronRightIcon, TriangleAlertIcon, WorkflowIcon } from "lucide-react";
 import type { ReactNode } from "react";
 
@@ -16,7 +16,7 @@ import { formatDayAwareTimestamp } from "../../timestampFormat";
 import type { TodoItem } from "../board/lanGroupBoard.logic";
 import { LanGroupTodoList } from "../board/LanGroupTodoBar";
 import type { LanGroupBoardSelection } from "../slots";
-import { type FeedItem, groupActivity } from "./activity.logic";
+import { type AttentionItem, type FeedItem, groupActivity } from "./activity.logic";
 import { messageSnippet, requestMessageFocus } from "./mentionAlerts";
 import { actorName, memberName } from "./names";
 
@@ -31,6 +31,12 @@ function Section({ title, children }: { readonly title: string; readonly childre
 
 const rowClass =
   "flex w-full cursor-pointer items-start gap-3 text-start outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset";
+
+const hintClass =
+  "flex cursor-pointer items-start gap-2 rounded-md px-1 text-start text-xs leading-relaxed text-muted-foreground wrap-anywhere outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset";
+
+/** Tasks a stuck one holds up that are named; the count says the rest. */
+const HOLDS_NAMED = 3;
 
 /**
  * The group's 动态 page: what waits for me, work that stopped, then the latest changes. Each row
@@ -49,13 +55,42 @@ export function LanGroupActivity({
 }) {
   const gt = useGT();
   const m = useMessages();
+  const locale = useLocale();
   const timestampFormat = useClientSettings((settings) => settings.timestampFormat);
   const nowMinute = useNowMinute();
   const nowMs = Date.parse(`${nowMinute}Z`);
-  const { attention, recent, parallel } = groupActivity(snapshot, todos);
+  const { attention, warnings, recent, parallel } = groupActivity(snapshot, todos);
   const index = lanGroupBoardIndex(snapshot);
   const where = (requirementId: string | null) => lanGroupRequirementPath(requirementId, index);
   const name = (memberId: LanGroupMemberId) => memberName(snapshot.members, memberId, m);
+
+  const attentionTitle = ({ kind, task }: AttentionItem) => {
+    switch (kind) {
+      case "failed":
+        return gt("“{title}” failed", { title: task.title });
+      case "declined":
+        return gt("“{title}” was declined", { title: task.title });
+      case "returned":
+        return gt("“{title}” went back for rework", { title: task.title });
+      case "checks":
+        return gt("“{title}” was delivered, but its checks failed", { title: task.title });
+      case "cannot-start":
+        return gt("“{title}” can't start: whoever it's for left or no longer offers their AI", {
+          title: task.title,
+        });
+    }
+  };
+  const holdsText = (holds: AttentionItem["holds"]) => {
+    if (holds.length === 0) return null;
+    const shown = holds.slice(0, HOLDS_NAMED).map((task) => `“${task.title}”`);
+    const titles =
+      new Intl.ListFormat(locale, { type: "conjunction", style: "narrow" }).format(shown) +
+      (holds.length > HOLDS_NAMED ? "…" : "");
+    return gt("{count, plural, one {Holds up {titles}} other {Holds up {count} tasks: {titles}}}", {
+      count: holds.length,
+      titles,
+    });
+  };
 
   const feedText = (item: FeedItem): { title: string; detail: string | null } => {
     switch (item.kind) {
@@ -133,10 +168,30 @@ export function LanGroupActivity({
             })}
           >
             <LanGroupTodoList groupId={groupId} snapshot={snapshot} items={todos} onOpen={onOpen} />
+            {warnings.map((item) => {
+              const holds = holdsText(item.holds);
+              return (
+                <button
+                  key={item.task.id}
+                  type="button"
+                  className={hintClass}
+                  onClick={() => onOpen({ type: "task", taskId: item.task.id })}
+                >
+                  <TriangleAlertIcon
+                    aria-hidden
+                    className="mt-0.5 size-3.5 shrink-0 text-destructive-foreground"
+                  />
+                  <span>
+                    <span className="font-medium text-foreground">{attentionTitle(item)}</span>
+                    {holds ? ` · ${holds}` : null}
+                  </span>
+                </button>
+              );
+            })}
             {parallel && (
               <button
                 type="button"
-                className="flex cursor-pointer items-start gap-2 rounded-md px-1 text-start text-xs leading-relaxed text-muted-foreground wrap-anywhere outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
+                className={hintClass}
                 onClick={() => onOpen({ type: "requirement", requirementId: parallel.next.id })}
               >
                 <WorkflowIcon aria-hidden className="mt-0.5 size-3.5 shrink-0 text-primary" />
@@ -154,11 +209,15 @@ export function LanGroupActivity({
             title={gt("Needs attention", { $context: "LAN group work that failed or went back" })}
           >
             <ul className="overflow-hidden rounded-lg border border-border bg-card">
-              {attention.map(({ kind, task }) => {
+              {attention.map((item) => {
+                const { kind, task } = item;
                 const detail =
                   kind === "returned"
                     ? task.returnReason
-                    : (task.progress?.summary ?? where(task.requirementId));
+                    : kind === "cannot-start"
+                      ? where(task.requirementId)
+                      : (task.progress?.summary ?? where(task.requirementId));
+                const holds = holdsText(item.holds);
                 return (
                   <li key={task.id} className="border-t border-border first:border-t-0">
                     <button
@@ -171,12 +230,13 @@ export function LanGroupActivity({
                       </span>
                       <span className="flex min-w-0 flex-1 flex-col">
                         <span className="text-sm font-medium wrap-anywhere">
-                          {kind === "failed"
-                            ? gt("“{title}” failed", { title: task.title })
-                            : kind === "declined"
-                              ? gt("“{title}” was declined", { title: task.title })
-                              : gt("“{title}” went back for rework", { title: task.title })}
+                          {attentionTitle(item)}
                         </span>
+                        {holds ? (
+                          <span className="text-xs font-medium text-destructive-foreground wrap-anywhere">
+                            {holds}
+                          </span>
+                        ) : null}
                         {detail ? (
                           <span className="line-clamp-2 text-xs text-muted-foreground wrap-anywhere">
                             {detail}

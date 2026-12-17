@@ -21,6 +21,7 @@ import {
   type LanGroupStreamItem,
   type LanGroupSummary,
   parseLanGroupInviteUrl,
+  updateGroupPins,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -251,6 +252,11 @@ export const applyEvent = (
       return {
         ...next,
         messages: upsertBy(next.messages, event.message).toSorted((a, b) => a.seq - b.seq),
+      };
+    case "message.pinned":
+      return {
+        ...next,
+        pinnedMessages: updateGroupPins(next.pinnedMessages, event.message, event.pinned),
       };
     case "requirement.upserted":
       return { ...next, requirements: upsertBy(next.requirements, event.requirement) };

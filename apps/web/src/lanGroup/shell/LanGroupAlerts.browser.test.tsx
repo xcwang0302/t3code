@@ -6,6 +6,7 @@ import type {
   LanGroupMessageId,
   LanGroupStreamItem,
   LanGroupSnapshot,
+  LanGroupTask,
   LanGroupTaskId,
 } from "@t3tools/contracts";
 import { describe, expect, it, vi } from "vite-plus/test";
@@ -249,6 +250,60 @@ describe("LanGroupMentionNotifier", () => {
       groupId: GROUP,
       selection: { type: "task", taskId: task.id },
     });
+  });
+
+  it("alerts once per round about a risk I can act on, in place of the turn it comes with", async () => {
+    using _focus = windowInFront();
+    using group = liveGroup();
+    await using _screen = await backdated(() =>
+      render(<LanGroupMentionNotifier groupIds={[GROUP]} onOpen={() => undefined} />),
+    );
+    const report = (fields: Partial<NonNullable<LanGroupTask["progress"]>>) => ({
+      round: 0,
+      stage: "awaiting-review" as const,
+      prUrl: null,
+      prTitle: null,
+      checks: "pending" as const,
+      branch: null,
+      summary: null,
+      screenshots: [],
+      updatedAt: "2026-12-04T02:00:00.000Z",
+      ...fields,
+    });
+    const delivered = groupTask({
+      id: "task-red" as LanGroupTaskId,
+      title: "Red",
+      column: "review",
+      review: { mode: "reviewer", reviewer: { type: "member", memberId: ZHANGSAN } },
+      progress: report({}),
+    });
+    const stuck = groupTask({ id: "task-stuck" as LanGroupTaskId, title: "Stuck", column: "todo" });
+    const next = groupTask({
+      id: "task-next" as LanGroupTaskId,
+      column: "todo",
+      waitsOn: [stuck.id],
+    });
+    await group.send({
+      type: "snapshot",
+      snapshot: groupSnapshot({ tasks: [delivered, stuck, next] }),
+    });
+    expect(toasts().elements()).toHaveLength(0);
+
+    const red = { ...delivered, progress: report({ checks: "failing" }) };
+    await group.emit({ type: "task.upserted", task: red });
+    await expect
+      .element(page.getByText("“Red” waits for your review, but its checks failed"))
+      .toBeVisible();
+    await group.emit({
+      type: "task.upserted",
+      task: { ...red, progress: report({ checks: "failing", updatedAt: "later" }) },
+    });
+    await group.emit({
+      type: "task.upserted",
+      task: { ...stuck, progress: report({ stage: "failed" }) },
+    });
+    await expect.element(page.getByText("“Stuck” failed and holds up 1 task")).toBeVisible();
+    expect(toasts().elements()).toHaveLength(2);
   });
 
   it("stays quiet for the group on screen, for caught-up messages, and outside @ when asked", async () => {

@@ -1,5 +1,6 @@
 import {
   LAN_GROUP_ATTACHMENT_MAX_BYTES,
+  canPinGroupMessage,
   type LanGroupAssignee,
   type LanGroupCommand,
   type LanGroupCommandResult,
@@ -55,6 +56,7 @@ type Rule =
  */
 const PERMISSIONS: { readonly [Type in LanGroupCommandType]: Rule } = {
   "message.send": "any member",
+  "message.pin": "any member",
   "read.mark": "any member",
   // The board checks the draft's requester or the group owner.
   "draft.confirm": "any member",
@@ -112,6 +114,7 @@ const PERMISSIONS: { readonly [Type in LanGroupCommandType]: Rule } = {
 // lines' own transactions and locks, which must not nest inside one of ours.
 const OWN_WRITES: ReadonlySet<LanGroupCommandType> = new Set<LanGroupCommandType>([
   "message.send",
+  "message.pin",
   "read.mark",
   "group.update",
   "invite.renew",
@@ -326,6 +329,30 @@ export const makeDispatcher = Effect.fn("LanGroupHost.makeDispatcher")(function*
         if (command.fromMyAi === true && caller.client === "browser") {
           return yield* invalid("A browser member has no AI of its own to post as.");
         }
+        const view = command.view;
+        if (view) {
+          if (!command.fromMyAi)
+            return yield* forbidden("Only a personal AI can send a group view.");
+          if (view.memberId) yield* requireMembers(groupId, [view.memberId]);
+          if (view.requirementId || view.taskId) {
+            const { requirements, tasks } = yield* board.snapshot(groupId);
+            const task = tasks.find((t) => t.id === view.taskId);
+            const requirement = requirements.find((r) => r.id === view.requirementId);
+            if ((view.taskId && !task) || (view.requirementId && !requirement)) {
+              return yield* invalid("The view refers to work outside this group.");
+            }
+            if (
+              task &&
+              requirement &&
+              task.requirementId !== requirement.id &&
+              !requirements.some(
+                (r) => r.id === task.requirementId && r.parentId === requirement.id,
+              )
+            ) {
+              return yield* invalid("The task is not in that requirement.");
+            }
+          }
+        }
         const attachmentIds = command.attachmentIds ?? [];
         if (command.text === "" && attachmentIds.length === 0) {
           return yield* invalid("A message needs some text or a file.");
@@ -360,6 +387,7 @@ export const makeDispatcher = Effect.fn("LanGroupHost.makeDispatcher")(function*
           attachments,
           mentionSpans,
           ...(share === undefined ? {} : { share }),
+          ...(view ? { assistant: { ...view, requesterId: memberId } } : {}),
         });
         yield* store.bindAttachments(groupId, message.id, attachmentIds);
         // Only people's messages reach the AI, so AI messages never wake an AI.
@@ -370,6 +398,16 @@ export const makeDispatcher = Effect.fn("LanGroupHost.makeDispatcher")(function*
             jobRequests.onHumanMessage(groupId, message),
           ),
         };
+      }
+      case "message.pin": {
+        const message = yield* store.bus.getMessage(groupId, command.messageId);
+        if (!message || message.author.type === "system")
+          return yield* invalid("No such discussion message.");
+        if (!canPinGroupMessage(message, memberId, yield* store.bus.ownerMemberId(groupId))) {
+          return yield* forbidden("Only the sender or the group owner can pin this message.");
+        }
+        yield* store.pinMessage(groupId, message, command.pinned);
+        return { result: {} };
       }
       case "read.mark":
         yield* store.markRead(groupId, memberId, command.seq);
@@ -592,6 +630,7 @@ export const makeDispatcher = Effect.fn("LanGroupHost.makeDispatcher")(function*
       me: caller.memberId,
       members: view.members,
       messages: view.messages,
+      ...(view.pinnedMessages.length ? { pinnedMessages: view.pinnedMessages } : {}),
       requirements,
       tasks,
       drafts,

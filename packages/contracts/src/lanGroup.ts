@@ -246,6 +246,43 @@ export const LanGroupShare = Schema.Struct({
 });
 export type LanGroupShare = typeof LanGroupShare.Type;
 
+const viewFilters = {
+  requirementId: Schema.optional(LanGroupRequirementId),
+  taskId: Schema.optional(LanGroupTaskId),
+  memberId: Schema.optional(LanGroupMemberId),
+  period: Schema.optional(Schema.Literals(["today", "yesterday", "week", "all"])),
+};
+const publicViews = ["board", "flow", "report", "workload", "delivery", "resources"] as const;
+
+/** Personal AI threads can share a public group view, never a local action or another member's identity. */
+export const LanGroupPublicView = Schema.Struct({
+  kind: Schema.Literals(publicViews),
+  ...viewFilters,
+});
+export type LanGroupPublicView = typeof LanGroupPublicView.Type;
+
+const tableCell = Schema.String.check(Schema.isMaxLength(500));
+export const LanGroupAssistantView = Schema.Struct({
+  kind: Schema.Literals([...publicViews, "table", "prototype", "handoff", "personal-board", "pin"]),
+  requesterId: LanGroupMemberId,
+  ...viewFilters,
+  title: Schema.optional(
+    TrimmedNonEmptyString.check(Schema.isMaxLength(LAN_GROUP_SHARE_TITLE_MAX_LENGTH)),
+  ),
+  text: Schema.optional(Schema.String.check(Schema.isMaxLength(LAN_GROUP_MESSAGE_MAX_LENGTH))),
+  messageIds: Schema.optional(Schema.Array(LanGroupMessageId).check(Schema.isMaxLength(20))),
+  mode: Schema.optional(Schema.Literals(["new", "existing"])),
+  columns: Schema.optional(Schema.Array(tableCell).check(Schema.isMaxLength(8))),
+  rows: Schema.optional(
+    Schema.Array(Schema.Array(tableCell).check(Schema.isMaxLength(8))).check(
+      Schema.isMaxLength(40),
+    ),
+  ),
+  html: Schema.optional(Schema.String.check(Schema.isMaxLength(24_000))),
+});
+export type LanGroupAssistantView = typeof LanGroupAssistantView.Type;
+export const LAN_GROUP_PIN_LIMIT = 20;
+
 export const LanGroupMessage = Schema.Struct({
   id: LanGroupMessageId,
   /** The host's event sequence when the message was first written; orders the chat. */
@@ -260,10 +297,36 @@ export const LanGroupMessage = Schema.Struct({
   /** Where the @s sit in `text`, when the sender's client said. */
   mentionSpans: Schema.optional(Schema.Array(LanGroupMentionSpan)),
   share: Schema.optional(LanGroupShare),
+  assistant: Schema.optional(LanGroupAssistantView),
   createdAt: IsoDateTime,
   updatedAt: IsoDateTime,
 });
 export type LanGroupMessage = typeof LanGroupMessage.Type;
+
+export function canPinGroupMessage(
+  message: LanGroupMessage,
+  me: LanGroupMemberId,
+  owner: LanGroupMemberId,
+) {
+  return (
+    message.author.type !== "system" &&
+    message.assistant?.kind !== "handoff" &&
+    message.assistant?.kind !== "personal-board" &&
+    message.assistant?.kind !== "pin" &&
+    (owner === me ||
+      ("memberId" in message.author && message.author.memberId === me) ||
+      message.assistant?.requesterId === me)
+  );
+}
+
+export function updateGroupPins(
+  pins: readonly LanGroupMessage[] | undefined,
+  message: LanGroupMessage,
+  pinned: boolean,
+) {
+  const rest = (pins ?? []).filter((item) => item.id !== message.id);
+  return pinned ? [...rest, message].sort((a, b) => b.seq - a.seq) : rest;
+}
 
 export const LanGroupJobStage = Schema.Literals([
   "offered",
@@ -463,6 +526,8 @@ export const LanGroupDraftTask = Schema.Struct({
   acceptanceCriteria: Schema.Array(Schema.String),
   /** Null: the request did not say who, so a person picks before confirming. */
   assignee: Schema.NullOr(LanGroupAssignee),
+  /** Omit to keep the assigned AI's selection, null to return to its defaults. */
+  aiModel: Schema.optional(Schema.NullOr(ModelSelection)),
   review: LanGroupDraftReview,
   /** The ref of its sub-requirement; null: directly under the requirement. */
   subRequirement: Schema.NullOr(TrimmedNonEmptyString),
@@ -759,6 +824,12 @@ export const LanGroupCommand = Schema.Union([
     share: Schema.optional(LanGroupShare),
     /** Written by one of the sender's own threads (`lan_group_send_message`): shown as their AI's. */
     fromMyAi: Schema.optional(Schema.Boolean),
+    view: Schema.optional(LanGroupPublicView),
+  }),
+  Schema.Struct({
+    type: Schema.Literal("message.pin"),
+    messageId: LanGroupMessageId,
+    pinned: Schema.Boolean,
   }),
   Schema.Struct({ type: Schema.Literal("read.mark"), seq: NonNegativeInt }),
   // A pending draft: its requester or the group owner. Confirming again puts nothing new up.
@@ -1178,6 +1249,9 @@ export const LanGroupSnapshot = Schema.Struct({
   members: Schema.Array(LanGroupMember),
   /** The newest messages, oldest first. */
   messages: Schema.Array(LanGroupMessage),
+  pinnedMessages: Schema.optional(
+    Schema.Array(LanGroupMessage).check(Schema.isMaxLength(LAN_GROUP_PIN_LIMIT)),
+  ),
   requirements: Schema.Array(LanGroupRequirement),
   tasks: Schema.Array(LanGroupTask),
   drafts: Schema.Array(LanGroupDraft),
@@ -1201,6 +1275,11 @@ export const LanGroupEvent = Schema.Union([
   Schema.Struct({ type: Schema.Literal("member.upserted"), member: LanGroupMember }),
   Schema.Struct({ type: Schema.Literal("member.removed"), memberId: LanGroupMemberId }),
   Schema.Struct({ type: Schema.Literal("message.upserted"), message: LanGroupMessage }),
+  Schema.Struct({
+    type: Schema.Literal("message.pinned"),
+    message: LanGroupMessage,
+    pinned: Schema.Boolean,
+  }),
   Schema.Struct({
     type: Schema.Literal("requirement.upserted"),
     requirement: LanGroupRequirement,

@@ -14,6 +14,7 @@ import { createFakeLanGroupClient } from "../client/fakeClient";
 import {
   actionLines,
   canDecideDraft,
+  canPickDraftModel,
   chatRows,
   draftCardRows,
   draftUnpicked,
@@ -174,6 +175,46 @@ describe("draft cards", () => {
       assignee: { type: "member", memberId: "member-lisi" as LanGroupMemberId },
     });
     expect(draftUnpicked({ ...draft, ...picked })).toBe(0);
+  });
+
+  it("says which tasks start at once, who passes each, and who may pick an AI's model", () => {
+    const snapshot = fakeSnapshot();
+    const draft = snapshot.drafts.find((entry) => entry.id === "draft-csv-samples")!;
+    const lisi = { type: "member", memberId: "member-lisi" as LanGroupMemberId } as const;
+    const tasks = (target: typeof draft) =>
+      draftCardRows(target).flatMap((row) =>
+        row.kind === "task" ? [[row.number, row.startsNow, row.reviewer, row.selfReviewed]] : [],
+      );
+    // In 样本整理, 李四 reviews as a whole; the last task has its own reviewer.
+    expect(tasks(draft)).toEqual([
+      [1, true, lisi, false],
+      [2, false, lisi, false],
+      [3, false, lisi, false],
+    ]);
+    // 李四 doing the work they would review is flagged; with nothing to wait on, both start now.
+    const parallel = {
+      ...draft,
+      ...withDraftTask(draft, "notes", { assignee: lisi }),
+    };
+    const unchained = {
+      ...parallel,
+      tasks: parallel.tasks.map((task) => ({ ...task, waitsOn: [] })),
+    };
+    expect(tasks(unchained).map((row) => [row[0], row[1], row[3]])).toEqual([
+      [1, true, false],
+      [2, true, false],
+      [3, true, true],
+    ]);
+
+    // 张三, the owner, picks for the group AI and their own AI, never for 李四's AI.
+    const lisiAi = { type: "member-ai", memberId: "member-lisi" as LanGroupMemberId } as const;
+    expect(canPickDraftModel(snapshot, { type: "group-ai" })).toBe(true);
+    expect(canPickDraftModel(snapshot, { type: "member-ai", memberId: snapshot.me })).toBe(true);
+    expect(canPickDraftModel(snapshot, lisiAi)).toBe(false);
+    expect(canPickDraftModel(snapshot, { type: "member", memberId: snapshot.me })).toBe(false);
+    const asLisi = { ...snapshot, me: "member-lisi" as LanGroupMemberId };
+    expect(canPickDraftModel(asLisi, lisiAi)).toBe(true);
+    expect(canPickDraftModel(asLisi, { type: "group-ai" })).toBe(false);
   });
 
   it("lets its requester and the owner decide, and only while it is pending", () => {

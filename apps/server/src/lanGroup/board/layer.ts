@@ -76,10 +76,12 @@ import {
   delegationPlace,
   dependentsOf,
   draftProblem,
+  draftTasksWithModels,
   endedUndone,
   isAiTask,
   isArchived,
   isPersonTask,
+  mayPickAiModel,
   mergeLateProgress,
   nextOrder,
   nextRound,
@@ -899,7 +901,7 @@ const make = Effect.gen(function* () {
               : (subIds.get(entry.subRequirement) as LanGroupRequirementId);
           const order = placed.get(parent) ?? 0;
           placed.set(parent, order + 1);
-          return newTask(
+          const task = newTask(
             {
               id: ids.get(entry.ref) as LanGroupTaskId,
               groupId,
@@ -921,6 +923,7 @@ const make = Effect.gen(function* () {
             },
             now,
           );
+          return { ...task, aiModel: entry.aiModel ?? null };
         });
         yield* requireSound(withChanges(board, tasks, requirements), {
           reviewers: tasks,
@@ -961,7 +964,11 @@ const make = Effect.gen(function* () {
           );
         const problem = draftProblem(content, members, { resolved: false });
         if (problem !== null) return yield* boardError("invalid", problem);
-        return { draft: { ...draft, ...content, version: expectedVersion + 1 } };
+        const picked = draftTasksWithModels(content.tasks, draft.tasks, caller);
+        if ("problem" in picked) return yield* boardError("forbidden", picked.problem);
+        return {
+          draft: { ...draft, ...content, tasks: picked.tasks, version: expectedVersion + 1 },
+        };
       }),
     );
   });
@@ -2358,6 +2365,14 @@ const make = Effect.gen(function* () {
     createDraft: Effect.fn("LanGroupBoard.createDraft")(function* (groupId, input) {
       const title = input.title.trim();
       if (title.length === 0) return yield* boardError("invalid", "The task draft has no title.");
+      const requester = {
+        memberId: input.requestedBy,
+        isOwner: input.requestedBy === (yield* bus.ownerMemberId(groupId)),
+      };
+      // The group AI wrote it: a model stays only where its requester may pick one.
+      const tasks = input.tasks.map(({ aiModel, ...task }) =>
+        aiModel != null && mayPickAiModel(task.assignee, requester) ? { ...task, aiModel } : task,
+      );
       const draft: LanGroupDraft = {
         id: LanGroupDraftId.make(yield* newId("draft")),
         version: 0,
@@ -2366,7 +2381,7 @@ const make = Effect.gen(function* () {
         sourceMessageId: input.sourceMessageId,
         source: input.source,
         subRequirements: input.subRequirements,
-        tasks: input.tasks,
+        tasks,
         status: "pending",
         confirmedBy: null,
         confirmedAt: null,

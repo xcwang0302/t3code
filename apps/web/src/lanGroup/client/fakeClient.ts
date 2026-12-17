@@ -3,6 +3,7 @@ import {
   type LanGroupAttachment,
   type LanGroupAttachmentId,
   lanGroupBoardIndex,
+  updateGroupPins,
   type LanGroupCommand,
   type LanGroupCommandResult,
   type LanGroupDocLink,
@@ -538,6 +539,12 @@ export function createFakeLanGroupClient(
           messages: [...state.messages.filter((m) => m.id !== event.message.id), event.message],
         };
         break;
+      case "message.pinned":
+        state = {
+          ...state,
+          pinnedMessages: updateGroupPins(state.pinnedMessages, event.message, event.pinned),
+        };
+        break;
       case "requirement.upserted":
         state = {
           ...state,
@@ -727,6 +734,7 @@ export function createFakeLanGroupClient(
           card: null,
           ...(attachments.length === 0 ? {} : { attachments }),
           ...(command.share === undefined ? {} : { share: command.share }),
+          ...(command.view ? { assistant: { ...command.view, requesterId: me } } : {}),
           ...(command.mentionSpans === undefined ? {} : { mentionSpans: command.mentionSpans }),
           createdAt: now(),
           updatedAt: now(),
@@ -749,6 +757,11 @@ export function createFakeLanGroupClient(
           }, 800);
         }
         return { messageId: next.id };
+      }
+      case "message.pin": {
+        const message = state.messages.find((m) => m.id === command.messageId);
+        if (message) emit({ type: "message.pinned", message, pinned: command.pinned });
+        return {};
       }
       case "read.mark":
         emit({ type: "read.updated", readSeq: command.seq });

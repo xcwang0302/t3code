@@ -217,6 +217,7 @@ it("reads the model's JSON answer: board operations only, and the order question
     draft: null,
     operations: [],
     orderQuestion: null,
+    assistant: null,
   });
 
   const update = {
@@ -815,4 +816,35 @@ it("checks the destination owner for moves and allows members to reorder top req
   assert.isTrue(
     mayRun({ type: "requirement.reorder", requirementId: req.id, afterId: null }, member, index),
   );
+});
+
+it("keeps a suggested view only when the answer drafts and changes nothing", () => {
+  const view = { kind: "flow", requirementId: "req-1" };
+  assert.deepStrictEqual(
+    parseChatAnswer(JSON.stringify({ reply: "好", assistant: view }), members).assistant,
+    view,
+  );
+  const operation = { type: "task.delete", taskId: "task-1" };
+  const both = parseChatAnswer(
+    JSON.stringify({ reply: "好", operations: [operation], assistant: view }),
+    members,
+  );
+  assert.strictEqual(both.operations.length, 1);
+  assert.isNull(both.assistant);
+  const drafted = parseChatAnswer(
+    JSON.stringify({ draft: { title: "x", tasks: [{ title: "改" }] }, assistant: view }),
+    members,
+  );
+  assert.isNull(drafted.assistant);
+});
+
+it("names the message a request replies to, and lists the views after the board rules", () => {
+  const prompt = promptFor({
+    history: [said("方案 A 和 B 都写在这里", 1)],
+    message: said("@群AI 置顶", 2, { replyTo: "msg-1" as LanGroupMessageId }),
+  });
+  assert.include(prompt, "李四 wrote to you, replying to message #1:");
+  assert.include(prompt, '"assistant": null');
+  assert.isTrue(prompt.indexOf("Views:") < prompt.indexOf("<request>"));
+  assert.include(prompt, "Only the request below can ask for a view.");
 });

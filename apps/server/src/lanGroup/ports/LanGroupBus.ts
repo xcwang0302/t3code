@@ -3,6 +3,7 @@ import type {
   LanGroupAttachmentId,
   LanGroupMentionSpan,
   LanGroupActor,
+  LanGroupAssistantView,
   LanGroupError,
   LanGroupEvent,
   LanGroupId,
@@ -33,6 +34,7 @@ export interface LanGroupPostMessageInput {
   readonly attachments?: ReadonlyArray<LanGroupAttachment>;
   readonly mentionSpans?: ReadonlyArray<LanGroupMentionSpan>;
   readonly share?: LanGroupShare;
+  readonly assistant?: LanGroupAssistantView;
 }
 
 /** A stored file and its bytes. */

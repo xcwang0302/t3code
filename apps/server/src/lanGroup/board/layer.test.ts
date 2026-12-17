@@ -458,6 +458,96 @@ it.layer(layer)("LanGroupBoard", (it) => {
     }),
   );
 
+  it.effect("lets only an AI's owner pick its model in a draft, and keeps the pick", () =>
+    Effect.gen(function* () {
+      const board = yield* LanGroupBoard;
+      const groupId = LanGroupId.make("group-draft-models");
+      const opus = { instanceId: "claudeAgent", model: "claude-opus-4-6" } as never;
+      const codex = { instanceId: "codex", model: "gpt-5" } as never;
+      const lisiAi = { type: "member-ai", memberId: LISI } as const;
+      // The group AI wrote 李四's draft: it cannot pick for the group AI, only for 李四's own AI.
+      const draft = yield* board.createDraft(groupId, {
+        ...draftOf([
+          work("mine", lisiAi, [], { aiModel: opus }),
+          work("group", { type: "group-ai" }, [], { aiModel: codex }),
+        ]),
+        requestedBy: LISI,
+      });
+      assert.deepStrictEqual(
+        draft.tasks.map((task) => task.aiModel),
+        [opus, undefined],
+      );
+      let version = 0;
+      const edit = (memberId: LanGroupMemberId, tasks: ReadonlyArray<LanGroupDraftTask>) =>
+        board
+          .handleCommand(caller(groupId, memberId), {
+            type: "draft.update",
+            draftId: draft.id,
+            expectedVersion: version,
+            title: "Plan",
+            subRequirements: [],
+            tasks,
+          })
+          .pipe(Effect.tap(() => Effect.sync(() => version++)));
+      const models = Effect.map(board.snapshot(groupId), (snapshot) =>
+        snapshot.drafts
+          .find((entry) => entry.id === draft.id)!
+          .tasks.map((task) => task.aiModel ?? null),
+      );
+
+      // 李四 cannot pick for the group AI; the owner can.
+      const forGroup = yield* Effect.flip(
+        edit(LISI, [
+          work("mine", lisiAi),
+          work("group", { type: "group-ai" }, [], { aiModel: opus }),
+        ]),
+      );
+      assert.strictEqual(forGroup.code, "forbidden");
+      yield* edit(OWNER, [
+        work("mine", lisiAi),
+        work("group", { type: "group-ai" }, [], { aiModel: codex }),
+      ]);
+      // Left out, 李四's pick stays; sent back as it was, too.
+      assert.deepStrictEqual(yield* models, [opus, codex]);
+      yield* edit(OWNER, [
+        work("mine", lisiAi, [], { aiModel: opus, title: "Renamed" }),
+        work("group", { type: "group-ai" }),
+      ]);
+      assert.deepStrictEqual(yield* models, [opus, codex]);
+      // The owner never picks for 李四's computer, and another AI does not inherit the pick.
+      const forLisi = yield* Effect.flip(
+        edit(OWNER, [
+          work("mine", lisiAi, [], { aiModel: codex }),
+          work("group", { type: "group-ai" }),
+        ]),
+      );
+      assert.strictEqual(forLisi.code, "forbidden");
+      yield* edit(OWNER, [
+        work("mine", { type: "member-ai", memberId: OWNER }),
+        work("group", { type: "group-ai" }, [], { aiModel: null }),
+      ]);
+      assert.deepStrictEqual(yield* models, [null, null]);
+      yield* edit(LISI, [
+        work("mine", lisiAi, [], { aiModel: opus }),
+        work("group", { type: "group-ai" }),
+      ]);
+
+      yield* board.handleCommand(caller(groupId, OWNER), {
+        type: "draft.confirm",
+        draftId: draft.id,
+        expectedVersion: version,
+      });
+      const { tasks } = yield* board.snapshot(groupId);
+      assert.deepStrictEqual(
+        tasks.map((task) => [task.title, task.aiModel]),
+        [
+          ["Task mine", opus],
+          ["Task group", null],
+        ],
+      );
+    }),
+  );
+
   it.effect("offers AI work once its waits are done; a late report never reopens it", () =>
     Effect.gen(function* () {
       const { board, groupId, idOf } = yield* standalonePlan("ready");

@@ -4,12 +4,14 @@ import {
   LAN_GROUP_MESSAGE_MAX_LENGTH,
   type LanGroupCommand,
   type LanGroupId,
+  type LanGroupMemberId,
   type LanGroupMessageId,
 } from "@t3tools/contracts";
 import {
   ArrowUpIcon,
   AtSignIcon,
   BotIcon,
+  LockIcon,
   PaperclipIcon,
   UserRoundIcon,
   XIcon,
@@ -50,6 +52,7 @@ import {
 interface Draft {
   readonly text: string;
   readonly picked: ReadonlyArray<PickedMention>;
+  readonly private?: boolean;
 }
 
 const MAX_MIB = LAN_GROUP_ATTACHMENT_MAX_BYTES / (1024 * 1024);
@@ -78,7 +81,11 @@ export function LanGroupComposer({
   replyTo,
   onCancelReply,
   onSent,
+  personal,
 }: {
+  readonly personal?:
+    | { readonly me: LanGroupMemberId; readonly open: (text: string) => void }
+    | undefined;
   readonly groupId: LanGroupId;
   /** Who can be mentioned from here: everyone but me. */
   readonly candidates: ReadonlyArray<MentionCandidate>;
@@ -92,7 +99,11 @@ export function LanGroupComposer({
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [saved] = useState(() => readComposerDraft(groupId));
-  const [draft, setDraft] = useState<Draft>({ text: saved.text, picked: saved.picked });
+  const [draft, setDraft] = useState<Draft>({
+    text: saved.text,
+    picked: saved.picked,
+    private: saved.private === true,
+  });
   const [files, setFiles] = useState<ReadonlyArray<ComposerFile>>(() =>
     saved.attachments.map((attachment) => ({
       key: attachment.id,
@@ -115,25 +126,66 @@ export function LanGroupComposer({
 
   const text = draft.text;
   const query = activeMentionQuery(text, caret);
+  const personalOption: MentionCandidate | null =
+    personal && query && text.slice(0, query.start).trim() === ""
+      ? {
+          key: "private",
+          label: gt("My AI"),
+          mention: { type: "member-ai", memberId: personal.me },
+        }
+      : null;
   const options =
     query === null || query.start === dismissedAt
       ? []
-      : filterMentionCandidates(candidates, query.query);
+      : filterMentionCandidates(
+          personalOption
+            ? [
+                ...candidates.filter(
+                  (c) => c.mention.type !== "member-ai" || c.mention.memberId !== personal?.me,
+                ),
+                personalOption,
+              ]
+            : candidates,
+          query.query,
+        );
+  const localMention =
+    personal &&
+    draft.picked.find(
+      (entry) =>
+        (entry.start === 0 || draft.private) &&
+        entry.mention.type === "member-ai" &&
+        entry.mention.memberId === personal.me,
+    );
+  const privatePrefix = (value: string) => {
+    const local = "@" + gt("My AI");
+    const trimmed = value.trimStart();
+    return trimmed.toLowerCase().startsWith(local.toLowerCase())
+      ? trimmed.slice(0, local.length)
+      : trimmed.match(/^@(?:我的\s*AI|my\s*AI\b)/i)?.[0];
+  };
+  // Editing a private mention must never move the remaining text to the public channel.
+  const isPrivate = !!(draft.private || localMention || privatePrefix(text));
+  const staysPrivate = (next: string) => next !== "" && (isPrivate || !!privatePrefix(next));
   const picking = options.length > 0;
   const activeIndex = Math.min(active, options.length - 1);
   const replyId = replyTo?.id ?? null;
   const uploaded = files.flatMap((entry) => (entry.attachment === null ? [] : [entry.attachment]));
   const waiting = files.some((entry) => entry.status !== "uploaded");
-  const canSend = !sending && !waiting && (text.trim() !== "" || uploaded.length > 0);
+  const canSend =
+    !sending &&
+    !waiting &&
+    (text.trim() !== "" || uploaded.length > 0) &&
+    (!isPrivate || !!personal);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- keeps the unsent text, @s and uploaded files on this machine, so leaving the group and coming back finds them
   useEffect(() => {
     writeComposerDraft(groupId, {
       text: draft.text,
       picked: draft.picked,
+      ...(isPrivate ? { private: true } : {}),
       attachments: files.flatMap((entry) => (entry.attachment === null ? [] : [entry.attachment])),
     });
-  }, [groupId, draft, files]);
+  }, [groupId, draft, files, isPrivate]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- moves keyboard focus to the message box when a reply is chosen
   useEffect(() => {
@@ -146,7 +198,11 @@ export function LanGroupComposer({
   ) => {
     const picked = carryPickedMentions(draft.picked, text, next.text);
     flushSync(() => {
-      setDraft({ text: next.text, picked: added ? [...picked, added] : picked });
+      setDraft({
+        text: next.text,
+        picked: added ? [...picked, added] : picked,
+        private: staysPrivate(next.text),
+      });
       setCaret(next.caret);
       setActive(0);
     });
@@ -212,6 +268,10 @@ export function LanGroupComposer({
 
   const addFiles = (picked: ReadonlyArray<File>) => {
     if (picked.length === 0) return;
+    if (isPrivate) {
+      setError({ text: gt("Add private files in your own thread."), unreachable: false });
+      return;
+    }
     setError(undefined);
     const room = LAN_GROUP_MESSAGE_ATTACHMENTS_MAX - files.length;
     if (picked.length > room) {
@@ -257,6 +317,21 @@ export function LanGroupComposer({
 
   const send = async () => {
     if (!canSend) return;
+    if (isPrivate) {
+      if (!personal) return;
+      if (files.length) {
+        setError({
+          text: gt("Remove the group attachments before switching to a private thread."),
+          unreachable: false,
+        });
+        return;
+      }
+      const request = localMention
+        ? text.slice(0, localMention.start) + text.slice(localMention.end)
+        : text.trimStart().slice(privatePrefix(text)?.length ?? 0);
+      personal.open(request.trim());
+      return;
+    }
     const trimmed = text.trim();
     const inert = inertRanges(text);
     const spans = mentionSpansToSend(
@@ -378,12 +453,17 @@ export function LanGroupComposer({
               onMouseEnter={() => setActive(index)}
               onClick={() => pick(candidate)}
             >
-              {candidate.mention.type === "member" ? (
+              {candidate.key === "private" ? (
+                <LockIcon aria-hidden className="size-4 text-primary" />
+              ) : candidate.mention.type === "member" ? (
                 <UserRoundIcon aria-hidden className="size-4 text-muted-foreground" />
               ) : (
                 <BotIcon aria-hidden className="size-4 text-primary" />
               )}
               <span className="min-w-0 truncate">{candidate.label}</span>
+              {candidate.key === "private" && (
+                <span className="ms-auto text-xs text-muted-foreground">{gt("Only you")}</span>
+              )}
             </li>
           ))}
         </ul>
@@ -424,7 +504,11 @@ export function LanGroupComposer({
         aria-activedescendant={picking ? `${listId}-${activeIndex}` : undefined}
         onChange={(event) => {
           const next = event.target.value;
-          setDraft({ text: next, picked: carryPickedMentions(draft.picked, text, next) });
+          setDraft({
+            text: next,
+            picked: carryPickedMentions(draft.picked, text, next),
+            private: staysPrivate(next),
+          });
           setCaret(event.target.selectionStart);
           setActive(0);
           setError(undefined);
@@ -443,7 +527,7 @@ export function LanGroupComposer({
         </ComposerControl>
         <ComposerControl
           aria-label={gt("Attach files")}
-          disabled={files.length >= LAN_GROUP_MESSAGE_ATTACHMENTS_MAX}
+          disabled={isPrivate || files.length >= LAN_GROUP_MESSAGE_ATTACHMENTS_MAX}
           onClick={() => fileInputRef.current?.click()}
         >
           <ComposerControlIcon icon={PaperclipIcon} />
@@ -470,16 +554,28 @@ export function LanGroupComposer({
           </p>
         ) : (
           <p className="min-w-0 flex-1 truncate text-xs text-muted-foreground">
-            <T>Everyone in the group sees this</T>
+            {isPrivate && !personal ? (
+              gt("Open T3 Code on your computer to use your own threads and board.")
+            ) : isPrivate ? (
+              gt("Private · opens on this computer")
+            ) : (
+              <T>Everyone in the group sees this</T>
+            )}
           </p>
         )}
         <button
           type="submit"
-          aria-label={gt("Send", { $context: "verb, sends the message" })}
+          aria-label={
+            isPrivate ? gt("Open privately") : gt("Send", { $context: "verb, sends the message" })
+          }
           disabled={!canSend}
           className="flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-full bg-message-action text-message-action-foreground shadow-xs hover:bg-message-action-hover focus-visible:outline-2 focus-visible:outline-ring disabled:pointer-events-none disabled:opacity-64"
         >
-          <ArrowUpIcon aria-hidden className="size-4" />
+          {isPrivate ? (
+            <LockIcon aria-hidden className="size-4" />
+          ) : (
+            <ArrowUpIcon aria-hidden className="size-4" />
+          )}
         </button>
       </div>
     </form>

@@ -5,6 +5,7 @@ import * as Schema from "effect/Schema";
 /** What the message box holds for a group while it is not sent: kept on this machine only. */
 export const ComposerDraft = Schema.Struct({
   text: Schema.String,
+  private: Schema.optional(Schema.Boolean),
   picked: Schema.Array(
     Schema.Struct({
       start: Schema.Number,

@@ -8,6 +8,8 @@ import { hasNotificationSound, playNotificationSound } from "../../threadNotific
 import { canDecideDraft } from "../ai/cards.logic";
 import { type MyTurn, myTurns } from "../board/lanGroupBoard.logic";
 import { mentionsMember } from "../client/reduce";
+import type { LanGroupBoardSelection } from "../slots";
+import { myRiskAlerts, type RiskAlert } from "./activity.logic";
 import { watchLanGroup } from "./groupStreams";
 import { LanGroupToastViewport, lanGroupToastManager } from "./LanGroupMessageToasts";
 import {
@@ -191,14 +193,46 @@ function alertMessage(
   );
 }
 
-/** A task or review needs my attention. */
-function alertTurn(
+function turnBody({ kind, title, selection }: MyTurn) {
+  return kind === "approve"
+    ? m(msg("Accept “{title}” for your AI", { title }))
+    : kind === "failed"
+      ? m(msg("Failed: “{title}”", { title }))
+      : selection.type === "review"
+        ? m(msg("Review “{title}” as a whole", { title }))
+        : m(msg("Review “{title}”", { title }));
+}
+
+function riskBody({ risk: { kind, task, holds } }: RiskAlert) {
+  const title = task.title;
+  const count = holds.length;
+  return kind === "checks"
+    ? m(msg("“{title}” waits for your review, but its checks failed", { title }))
+    : kind === "failed"
+      ? m(
+          msg(
+            "“{title}” failed and holds up {count, plural, one {{count} task} other {{count} tasks}}",
+            { title, count },
+          ),
+        )
+      : m(
+          msg(
+            "“{title}” was declined and holds up {count, plural, one {{count} task} other {{count} tasks}}",
+            { title, count },
+          ),
+        );
+}
+
+/** A task or review needs my attention, or work I can act on is at risk. */
+function alertBoard(
   groupId: LanGroupId,
   snapshot: LanGroupSnapshot,
-  turn: MyTurn,
+  key: string,
+  body: string,
+  selection: LanGroupBoardSelection,
   open: (groupId: LanGroupId) => void,
 ) {
-  if (!firstAlert(`${groupId}:${turn.key}`)) return;
+  if (!firstAlert(`${groupId}:${key}`)) return;
   const { notificationMode: mode, inAppNotificationsEnabled } = getClientSettings();
   const plan = planMessageAlert({
     mode,
@@ -213,30 +247,24 @@ function alertTurn(
       hasNotificationSound(getClientSettings().notificationMode),
     );
   }
-  const { title, selection } = turn;
-  const body =
-    turn.kind === "approve"
-      ? m(msg("Accept “{title}” for your AI", { title }))
-      : turn.kind === "failed"
-        ? m(msg("Failed: “{title}”", { title }))
-        : selection.type === "review"
-          ? m(msg("Review “{title}” as a whole", { title }))
-          : m(msg("Review “{title}”", { title }));
   const show = () => {
     requestBoardFocus(groupId, selection);
     open(groupId);
   };
   if (plan.show === "toast") {
     lanGroupToastManager.add({
-      id: `turn:${groupId}:${turn.key}`,
+      id: `turn:${groupId}:${key}`,
       title: snapshot.group.name,
       description: body,
       data: { mention: true, groupName: snapshot.group.name, onOpen: show },
     });
   } else if (plan.show === "desktop") {
-    showDesktop(snapshot.group.name, body, `lan-group-turn:${groupId}:${turn.key}`, show);
+    showDesktop(snapshot.group.name, body, `lan-group-turn:${groupId}:${key}`, show);
   }
 }
+
+const selectionKey = (selection: LanGroupBoardSelection) =>
+  `${selection.type}:${selection.type === "task" ? selection.taskId : selection.requirementId}`;
 
 // The host publishes a new review round before its returned tasks. Only alert when
 // the review actually opens, not while the previous delivery is still on screen.
@@ -255,8 +283,9 @@ function GroupMessageWatcher({
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- holds the group's shared stream open to raise message alerts while the app runs
   useEffect(() => {
     let liveSince: number | null = null;
-    // My turns as last seen; null until the first view, whose turns are not news.
+    // My turns and risks as last seen; null until the first view, whose ones are not news.
     let turns: ReadonlySet<string> | null = null;
+    let risks: ReadonlySet<string> = new Set();
     return watchLanGroup(groupId, {
       onView: (view, item, previous) => {
         const now = Date.now();
@@ -275,13 +304,29 @@ function GroupMessageWatcher({
           view.snapshot.me === previous.snapshot.me
         )
           return;
-        const current = myTurns(view.snapshot);
+        const snapshot = view.snapshot;
+        const current = myTurns(snapshot);
+        const currentRisks = myRiskAlerts(snapshot);
         if (turns !== null && item?.type === "event" && !catchingUp) {
+          // One alert per place it opens; a risk says more than the turn it comes with.
+          const opened = new Set<string>();
+          const raise = (key: string, body: string, selection: LanGroupBoardSelection) => {
+            const place = selectionKey(selection);
+            if (opened.has(place)) firstAlert(`${groupId}:${key}`);
+            else {
+              opened.add(place);
+              alertBoard(groupId, snapshot, key, body, selection, open);
+            }
+          };
+          for (const alert of currentRisks) {
+            if (!risks.has(alert.key)) raise(alert.key, riskBody(alert), alert.selection);
+          }
           for (const turn of current) {
-            if (!turns.has(turnIdentity(turn))) alertTurn(groupId, view.snapshot, turn, open);
+            if (!turns.has(turnIdentity(turn))) raise(turn.key, turnBody(turn), turn.selection);
           }
         }
         turns = new Set(current.map(turnIdentity));
+        risks = new Set(currentRisks.map((alert) => alert.key));
       },
     });
   }, [groupId]);

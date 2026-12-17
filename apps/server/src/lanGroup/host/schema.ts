@@ -91,6 +91,13 @@ export const ensureLanGroupHostSchema = Effect.gen(function* () {
   if (!messageColumns.some((column) => column.name === "share_json")) {
     yield* sql`ALTER TABLE lan_group_messages ADD COLUMN share_json TEXT`;
   }
+  if (!messageColumns.some((column) => column.name === "assistant_json")) {
+    yield* sql`ALTER TABLE lan_group_messages ADD COLUMN assistant_json TEXT`;
+  }
+  if (!messageColumns.some((column) => column.name === "pinned")) {
+    yield* sql`ALTER TABLE lan_group_messages ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0`;
+  }
+  yield* sql`CREATE INDEX IF NOT EXISTS lan_group_pinned ON lan_group_messages(group_id, seq) WHERE pinned = 1`;
   yield* sql`
     CREATE INDEX IF NOT EXISTS idx_lan_group_messages_seq ON lan_group_messages (group_id, seq)
   `;

@@ -9,7 +9,7 @@ import * as Schema from "effect/Schema";
 import * as ServerConfig from "../../apps/server/src/config.ts";
 import { chatPrompt, parseChatAnswer } from "../../apps/server/src/lanGroup/ai/logic.ts";
 import { makeCodexTextGeneration } from "../../apps/server/src/textGeneration/CodexTextGeneration.ts";
-import { cases, group, members } from "./cases.ts";
+import { cases, group, members, viewCases } from "./cases.ts";
 import { grade } from "./grade.ts";
 
 const { values } = NodeUtil.parseArgs({
@@ -22,7 +22,9 @@ const { values } = NodeUtil.parseArgs({
 });
 const { out, model } = values;
 const samples = Number(values.samples);
-const fixtures = cases.filter((fixture) => !values.case || values.case.includes(fixture.id));
+const fixtures = [...cases, ...viewCases].filter(
+  (fixture) => !values.case || values.case.includes(fixture.id),
+);
 if (!out || !model || !fixtures.length || !Number.isSafeInteger(samples) || samples < 1) {
   throw new Error(
     "Use --out <directory> --model <configured model> [--case <id>] [--samples <count>].",
@@ -45,7 +47,7 @@ await Effect.runPromise(
         members,
         history: fixture.history,
         tasks: fixture.tasks,
-        requirements: [],
+        requirements: fixture.requirements ?? [],
         drafts: [],
         docs: [],
         message: fixture.message,

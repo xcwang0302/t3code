@@ -19,7 +19,7 @@ import type {
   LanGroupTaskId,
   LanGroupTaskReview,
 } from "@t3tools/contracts";
-import { lanGroupReviewUnit, lanGroupTaskArchived } from "@t3tools/contracts";
+import { lanGroupAssigneeKey, lanGroupReviewUnit, lanGroupTaskArchived } from "@t3tools/contracts";
 
 import type { TaskById } from "../board/lanGroupBoard.logic";
 
@@ -193,6 +193,12 @@ export type DraftCardRow =
       readonly task: LanGroupDraftTask;
       /** The numbers of the tasks it waits for. */
       readonly after: ReadonlyArray<number>;
+      /** Nothing holds it back: it can start as soon as the draft is confirmed. */
+      readonly startsNow: boolean;
+      /** Who passes it in the end: its own reviewer, its sub-requirement's, or the requester. */
+      readonly reviewer: LanGroupAssignee | null;
+      /** Its reviewer is the one who does it, which the board refuses. */
+      readonly selfReviewed: boolean;
     };
 
 /**
@@ -216,14 +222,39 @@ export function draftCardRows(draft: LanGroupDraft): ReadonlyArray<DraftCardRow>
       ...(sub === undefined
         ? []
         : [{ kind: "sub" as const, sub, count: tasks.length, after: sub.waitsOn.map(titleOf) }]),
-      ...tasks.map((task) => ({
-        kind: "task" as const,
-        number: numberOf.get(task.ref) ?? 0,
-        task,
-        after: task.waitsOn.flatMap((ref) => numberOf.get(ref) ?? []),
-      })),
+      ...tasks.map((task) => {
+        const reviewer =
+          task.review.mode === "reviewer"
+            ? task.review.reviewer
+            : sub === undefined
+              ? { type: "member" as const, memberId: draft.requestedBy }
+              : sub.reviewer;
+        return {
+          kind: "task" as const,
+          number: numberOf.get(task.ref) ?? 0,
+          task,
+          after: task.waitsOn.flatMap((ref) => numberOf.get(ref) ?? []),
+          startsNow: task.waitsOn.length === 0 && (sub?.waitsOn.length ?? 0) === 0,
+          reviewer,
+          selfReviewed:
+            reviewer !== null &&
+            task.assignee !== null &&
+            lanGroupAssigneeKey(reviewer) === lanGroupAssigneeKey(task.assignee),
+        };
+      }),
     ];
   });
+}
+
+/** Whether I may pick the model of the AI doing a draft task: my own AI, or the group AI as owner. */
+export function canPickDraftModel(
+  snapshot: LanGroupSnapshot,
+  who: LanGroupAssignee | null,
+): boolean {
+  if (who === null || who.type === "member") return false;
+  return who.type === "group-ai"
+    ? snapshot.me === snapshot.group.ownerMemberId
+    : who.memberId === snapshot.me;
 }
 
 /** Whether I can change, confirm or drop the draft: its requester or the owner, while pending. */
@@ -248,7 +279,7 @@ export function draftUnpicked(draft: LanGroupDraft): number {
 export const withDraftTask = (
   draft: LanGroupDraft,
   ref: string,
-  patch: Partial<Pick<LanGroupDraftTask, "assignee" | "review">>,
+  patch: Partial<Pick<LanGroupDraftTask, "assignee" | "review" | "aiModel">>,
 ): LanGroupDraftContent => ({
   title: draft.title,
   subRequirements: draft.subRequirements,

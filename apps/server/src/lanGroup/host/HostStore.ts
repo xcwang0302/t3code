@@ -1,8 +1,10 @@
 import {
   LAN_GROUP_ATTACHMENTS_TOTAL_MAX_BYTES,
   LAN_GROUP_MESSAGE_MAX_LENGTH,
+  LAN_GROUP_PIN_LIMIT,
   LAN_GROUP_SNAPSHOT_MESSAGE_LIMIT,
   LanGroupActor,
+  LanGroupAssistantView,
   LanGroupAttachment,
   LanGroupAttachmentId,
   LanGroupError,
@@ -76,6 +78,7 @@ export interface GroupView {
   readonly group: LanGroupInfo;
   readonly members: ReadonlyArray<LanGroupMember>;
   readonly messages: ReadonlyArray<LanGroupMessage>;
+  readonly pinnedMessages: ReadonlyArray<LanGroupMessage>;
   readonly lastSeq: number;
   readonly readSeq: number;
 }
@@ -130,6 +133,7 @@ interface MessageRow {
   readonly attachments_json: string;
   readonly mention_spans_json: string;
   readonly share_json: string | null;
+  readonly assistant_json: string | null;
   readonly created_at: string;
   readonly updated_at: string;
 }
@@ -162,6 +166,9 @@ const CardJson = Schema.fromJsonString(LanGroupMessageCard);
 const AttachmentsJson = Schema.fromJsonString(Schema.Array(LanGroupAttachment));
 const MentionSpansJson = Schema.fromJsonString(Schema.Array(LanGroupMentionSpan));
 const ShareJson = Schema.fromJsonString(LanGroupShare);
+const AssistantJson = Schema.fromJsonString(LanGroupAssistantView);
+const decodeAssistant = Schema.decodeUnknownEffect(AssistantJson);
+const encodeAssistant = Schema.encodeEffect(AssistantJson);
 const EventJson = Schema.fromJsonString(LanGroupEvent);
 const ResultJson = Schema.fromJsonString(LanGroupCommandResultSchema);
 const decodeMemberIds = Schema.decodeUnknownEffect(MemberIds);
@@ -283,6 +290,11 @@ export class LanGroupHostStore extends Context.Service<
       memberId: LanGroupMemberId,
       offered: boolean,
       status: LanGroupAiStatus,
+    ) => Effect.Effect<void, LanGroupError>;
+    readonly pinMessage: (
+      groupId: LanGroupId,
+      message: LanGroupMessage,
+      pinned: boolean,
     ) => Effect.Effect<void, LanGroupError>;
     readonly markRead: (
       groupId: LanGroupId,
@@ -441,6 +453,9 @@ const make = Effect.gen(function* () {
       ...(attachments.length === 0 ? {} : { attachments }),
       ...(mentionSpans.length === 0 ? {} : { mentionSpans }),
       ...(row.share_json === null ? {} : { share: yield* decodeShare(row.share_json) }),
+      ...(row.assistant_json === null
+        ? {}
+        : { assistant: yield* decodeAssistant(row.assistant_json) }),
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     } satisfies LanGroupMessage;
@@ -661,6 +676,7 @@ const make = Effect.gen(function* () {
             ...(attachments.length === 0 ? {} : { attachments }),
             ...(mentionSpans.length === 0 ? {} : { mentionSpans }),
             ...(input.share === undefined ? {} : { share: input.share }),
+            ...(input.assistant === undefined ? {} : { assistant: input.assistant }),
             createdAt: now,
             updatedAt: now,
           };
@@ -679,6 +695,8 @@ const make = Effect.gen(function* () {
               attachments_json: yield* encodeAttachments(attachments),
               mention_spans_json: yield* encodeMentionSpans(mentionSpans),
               share_json: input.share === undefined ? null : yield* encodeShare(input.share),
+              assistant_json:
+                input.assistant === undefined ? null : yield* encodeAssistant(input.assistant),
               created_at: now,
               updated_at: now,
             })}
@@ -952,8 +970,21 @@ const make = Effect.gen(function* () {
       ) ORDER BY seq
     `.pipe(storeFailure("read the messages"));
     const messages = yield* Effect.forEach(rows, toMessage).pipe(storeFailure("read the messages"));
+    const pins = yield* sql<MessageRow>`
+      SELECT * FROM lan_group_messages WHERE group_id = ${groupId} AND pinned = 1 ORDER BY seq DESC
+    `.pipe(storeFailure("read pinned messages"));
+    const pinnedMessages = yield* Effect.forEach(pins, toMessage).pipe(
+      storeFailure("read pinned messages"),
+    );
     const info = yield* toInfo(group).pipe(storeFailure("read the group"));
-    return { group: info, members, messages, lastSeq: group.last_seq, readSeq: me.read_seq };
+    return {
+      group: info,
+      members,
+      messages,
+      pinnedMessages,
+      lastSeq: group.last_seq,
+      readSeq: me.read_seq,
+    };
   });
 
   return LanGroupHostStore.of({
@@ -1049,6 +1080,19 @@ const make = Effect.gen(function* () {
         yield* publishMember(groupId, memberId);
       },
     ),
+    pinMessage: Effect.fn("LanGroupHostStore.pinMessage")(function* (groupId, message, pinned) {
+      const pins = yield* sql<{ message_id: string }>`
+        SELECT message_id FROM lan_group_messages WHERE group_id = ${groupId} AND pinned = 1
+      `.pipe(storeFailure("read pinned messages"));
+      if (pins.some((row) => row.message_id === message.id) === pinned) return;
+      if (pinned && pins.length >= LAN_GROUP_PIN_LIMIT)
+        return yield* invalid("Unpin a message before pinning another.");
+      yield* sql`UPDATE lan_group_messages SET pinned = ${pinned ? 1 : 0}
+        WHERE group_id = ${groupId} AND message_id = ${message.id}`.pipe(
+        storeFailure("pin the message"),
+      );
+      yield* publish(groupId, { type: "message.pinned", message, pinned });
+    }),
     markRead: Effect.fn("LanGroupHostStore.markRead")(function* (groupId, memberId, seq) {
       const group = yield* requireGroup(groupId);
       const before = yield* readMember(groupId, memberId);

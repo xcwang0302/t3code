@@ -1,67 +1,55 @@
-import { scopeProjectRef } from "@t3tools/client-runtime/environment";
+import type { LanGroupAttachment, LanGroupId } from "@t3tools/contracts";
 import { useGT } from "gt-react";
 import { MessageSquarePlusIcon } from "lucide-react";
+import { useState } from "react";
 
 import { Button } from "../../components/ui/button";
-import {
-  Menu,
-  MenuGroup,
-  MenuGroupLabel,
-  MenuItem,
-  MenuPopup,
-  MenuTrigger,
-} from "../../components/ui/menu";
-import { useNewThreadHandler } from "../../hooks/useHandleNewThread";
-import { useProjects } from "../../state/entities";
-import { usePrimaryEnvironmentId } from "../../state/environments";
 import { getLanGroupClient } from "../client/hooks";
-import { toastLanGroupFailure } from "./feedback";
+import { LanGroupHandoffDialog } from "../personal/LanGroupHandoffDialog";
+import type { HandoffMaterial } from "../personal/personalTools.logic";
 
-type SharedText = { readonly title: string; readonly text: string };
+type SharedText = {
+  readonly title: string;
+  readonly text: string;
+  /** With the group, the message's files are offered too; none is added unless ticked. */
+  readonly groupId?: LanGroupId;
+  readonly attachments?: ReadonlyArray<LanGroupAttachment>;
+  readonly compact?: boolean;
+  readonly capture?: (() => HandoffMaterial) | undefined;
+};
 
-function DraftProjects({ title, text }: SharedText) {
+/** Takes group text (and files) into a draft of one of my threads, the way a handoff does. */
+export function LanGroupDraftFromShare({
+  title,
+  text,
+  groupId,
+  attachments,
+  compact,
+  capture,
+}: SharedText) {
   const gt = useGT();
-  const primary = usePrimaryEnvironmentId();
-  const projects = useProjects().filter(
-    (project) =>
-      project.environmentId === primary && !project.isScratch && project.archivedAt == null,
-  );
-  const openDraft = useNewThreadHandler();
-  return (
-    <MenuGroup>
-      <MenuGroupLabel>{gt("Open this text as a draft in…")}</MenuGroupLabel>
-      {projects.length === 0 && <MenuItem disabled>{gt("No projects available")}</MenuItem>}
-      {projects.map((project) => (
-        <MenuItem
-          key={project.id}
-          onClick={() => {
-            const prompt = `${title}\n\n${text}`.replace(/^/gm, "> ") + "\n\n";
-            void openDraft(scopeProjectRef(project.environmentId, project.id), { prompt }).catch(
-              (error: unknown) => toastLanGroupFailure(gt("Could not open the draft"), error),
-            );
-          }}
-        >
-          {project.title}
-        </MenuItem>
-      ))}
-    </MenuGroup>
-  );
-}
-
-export function LanGroupDraftFromShare(props: SharedText) {
-  const gt = useGT();
+  const [material, setMaterial] = useState<HandoffMaterial | null>(null);
   if (getLanGroupClient().kind !== "rpc") return null;
   return (
     <div>
-      <Menu>
-        <MenuTrigger render={<Button variant="ghost-muted" size="xs" />}>
-          <MessageSquarePlusIcon />
-          {gt("Continue in a new thread")}
-        </MenuTrigger>
-        <MenuPopup align="start">
-          <DraftProjects {...props} />
-        </MenuPopup>
-      </Menu>
+      <Button
+        variant="ghost-muted"
+        size={compact ? "icon-xs" : "xs"}
+        onClick={() => setMaterial(capture?.() ?? { title, text, attachments: attachments ?? [] })}
+        aria-label={gt("Continue in my thread")}
+        title={gt("Continue in my thread")}
+      >
+        <MessageSquarePlusIcon />
+        {compact ? null : gt("Continue in my thread")}
+      </Button>
+      {material ? (
+        <LanGroupHandoffDialog
+          groupId={groupId ?? null}
+          material={material}
+          mode="new"
+          onClose={() => setMaterial(null)}
+        />
+      ) : null}
     </div>
   );
 }

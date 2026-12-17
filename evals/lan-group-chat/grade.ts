@@ -58,5 +58,15 @@ export function grade(expect: Expect, answer: ChatAnswer): { pass: boolean; why:
   for (const pattern of expect.replyMatches ?? []) {
     if (!pattern.test(answer.reply)) why.push(`reply does not match ${pattern}`);
   }
+  const view = answer.assistant;
+  if (expect.view === null && view !== null) why.push(`showed a ${String(view.kind)} view`);
+  if (expect.view) {
+    if (view === null) why.push(`no ${expect.view.kind} view`);
+    else {
+      for (const [field, want] of Object.entries(expect.view)) {
+        if (view[field] !== want) why.push(`view ${field} is ${String(view[field])}, not ${want}`);
+      }
+    }
+  }
   return { pass: why.length === 0, why };
 }

@@ -7,6 +7,7 @@ import {
   type LanGroupId,
   type LanGroupSnapshot,
   type LanGroupTaskId,
+  type ModelSelection,
 } from "@t3tools/contracts";
 import { T, useGT, useLocale, Var } from "gt-react";
 import { CheckIcon, LayersIcon } from "lucide-react";
@@ -25,12 +26,15 @@ import { toastManager } from "../../components/ui/toast";
 import { useClientSettings } from "../../hooks/useSettings";
 import { cn } from "../../lib/utils";
 import { formatShortTimestamp } from "../../timestampFormat";
+import { isLanGroupBrowserPage } from "../browserPage";
 import { sendLanGroupCommand } from "../client/hooks";
 import type { LanGroupBoardSelection } from "../slots";
+import { AiModelChoice } from "./AiModelChoice";
 import {
   assigneeChoices,
   assigneeName,
   canDecideDraft,
+  canPickDraftModel,
   confirmedDraft,
   draftCardRows,
   draftUnpicked,
@@ -144,7 +148,18 @@ export function LanGroupDraftCard({
   }
 
   const rows = draftCardRows(draft);
+  const taskRows = rows.flatMap((row) => (row.kind === "task" ? [row] : []));
+  const startNow = taskRows.filter((row) => row.startsNow).map((row) => row.number);
+  const selfReviewed = taskRows.filter((row) => row.selfReviewed).length;
   const unpicked = draftUnpicked(draft);
+  // Only this computer's models can be picked; a browser page has none.
+  const localModels = !isLanGroupBrowserPage();
+  const doerOf = (number: number) => {
+    const who = draft.tasks[number - 1]?.assignee ?? null;
+    return who === null
+      ? gt("not picked yet", { $context: "who does a draft task" })
+      : whoLabel(who);
+  };
   const choices = assigneeChoices(snapshot.members);
   const { discussion, docs } = draft.source;
   const picker = (input: {
@@ -204,6 +219,15 @@ export function LanGroupDraftCard({
       </Select>
     );
   };
+  const withParentLabel = (row: (typeof taskRows)[number]) => {
+    const parent =
+      row.task.subRequirement === null
+        ? gt("With the requirement")
+        : gt("With its sub-requirement");
+    return row.reviewer === null
+      ? parent
+      : gt("{parent} · {who}", { parent, who: whoLabel(row.reviewer) });
+  };
   const chosen = (key: string) => choices.find((choice) => lanGroupAssigneeKey(choice) === key);
   const pickTask = (task: LanGroupDraftTask, field: "assignee" | "review") => (key: string) => {
     if (field === "review" && key === WITH_PARENT) {
@@ -216,7 +240,9 @@ export function LanGroupDraftCard({
       withDraftTask(
         draft,
         task.ref,
-        field === "assignee" ? { assignee: who } : { review: { mode: "reviewer", reviewer: who } },
+        field === "assignee"
+          ? { assignee: who, aiModel: null }
+          : { review: { mode: "reviewer", reviewer: who } },
       ),
     );
   };
@@ -251,6 +277,15 @@ export function LanGroupDraftCard({
             </a>
           ))}
         </p>
+        {startNow.length > 1 ? (
+          <p className="text-xs text-muted-foreground">
+            {startNow.length === draft.tasks.length
+              ? gt("All {count} tasks can start at once", { count: startNow.length })
+              : gt("Tasks {numbers} can start at once; the others wait their turn", {
+                  numbers: startNow.join(", "),
+                })}
+          </p>
+        ) : null}
       </div>
       <div
         role="table"
@@ -316,9 +351,29 @@ export function LanGroupDraftCard({
                 <span className="text-foreground">{row.task.title}</span>
                 {row.after.length > 0 ? (
                   <span className="text-xs text-muted-foreground">
-                    {gt("Waits for {steps} to be done", { steps: row.after.join(", ") })}
+                    {gt("Waits for {steps} to be done", {
+                      steps: row.after
+                        .map((number) => gt("{number} ({who})", { number, who: doerOf(number) }))
+                        .join(", "),
+                    })}
                   </span>
                 ) : null}
+                {row.selfReviewed ? (
+                  <span className="text-xs text-warning-foreground">
+                    {gt("The one who does it would review it. Pick another reviewer.")}
+                  </span>
+                ) : null}
+                {row.task.assignee === null || row.task.assignee.type === "member" ? null : (
+                  <DraftTaskModel
+                    task={row.task}
+                    canPick={
+                      canDecide && localModels && canPickDraftModel(snapshot, row.task.assignee)
+                    }
+                    onChange={(next) =>
+                      update(withDraftTask(draft, row.task.ref, { aiModel: next }))
+                    }
+                  />
+                )}
                 {detailsShown ? <DraftTaskDetails task={row.task} /> : null}
               </span>
               <span className="col-start-2 px-1 @lg/draft:col-start-3">
@@ -332,10 +387,7 @@ export function LanGroupDraftCard({
                 {picker({
                   label: gt("Who reviews {title}", { title: row.task.title }),
                   value: row.task.review.mode === "reviewer" ? row.task.review.reviewer : null,
-                  withParent:
-                    row.task.subRequirement === null
-                      ? gt("With the requirement")
-                      : gt("With its sub-requirement"),
+                  withParent: withParentLabel(row),
                   isWithParent: row.task.review.mode === "with-parent",
                   onPick: pickTask(row.task, "review"),
                 })}
@@ -351,6 +403,13 @@ export function LanGroupDraftCard({
               {gt(
                 "{count, plural, one {Pick {count} more person before confirming} other {Pick {count} more people before confirming}}",
                 { count: unpicked },
+              )}
+            </span>
+          ) : selfReviewed > 0 ? (
+            <span className="text-warning-foreground">
+              {gt(
+                "{count, plural, one {Pick another reviewer for {count} task before confirming} other {Pick other reviewers for {count} tasks before confirming}}",
+                { count: selfReviewed },
               )}
             </span>
           ) : canDecide ? (
@@ -372,7 +431,7 @@ export function LanGroupDraftCard({
             </Button>
             <Button
               size="sm"
-              disabled={sending || unpicked > 0}
+              disabled={sending || unpicked > 0 || selfReviewed > 0}
               onClick={() =>
                 void run(
                   { type: "draft.confirm" },
@@ -390,6 +449,42 @@ export function LanGroupDraftCard({
         ) : null}
       </div>
     </div>
+  );
+}
+
+/**
+ * The model an AI works on a draft task with. Only whoever runs that AI picks it, from their own
+ * computer's models; everyone else sees what was picked.
+ */
+function DraftTaskModel({
+  task,
+  canPick,
+  onChange,
+}: {
+  readonly task: LanGroupDraftTask;
+  readonly canPick: boolean;
+  readonly onChange: (next: ModelSelection | null) => void;
+}) {
+  const gt = useGT();
+  if (!canPick) {
+    return task.aiModel == null ? null : (
+      <span className="text-xs text-muted-foreground">
+        {gt("Model: {model}", { model: task.aiModel.model })}
+      </span>
+    );
+  }
+  return (
+    <span className="flex min-w-0 flex-wrap items-center gap-1.5 pt-1 text-xs text-muted-foreground">
+      {gt("Model", { $context: "the model an AI uses for a draft task" })}
+      <AiModelChoice
+        projectId={null}
+        value={task.aiModel ?? null}
+        defaultLabel={gt("Its usual model", { $context: "model choice" })}
+        ariaLabel={gt("Model for {title}", { title: task.title })}
+        resetLabel={gt("Use the AI's usual model")}
+        onChange={onChange}
+      />
+    </span>
   );
 }
 

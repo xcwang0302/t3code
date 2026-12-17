@@ -5,6 +5,7 @@ import {
   lanGroupAssigneeKey,
   type LanGroupBoardIndex,
   type LanGroupDraftContent,
+  type LanGroupDraftTask,
   type LanGroupJobStage,
   type LanGroupMember,
   type LanGroupMemberId,
@@ -23,6 +24,7 @@ import {
   type LanGroupTaskReview,
   lanGroupTaskWaits,
 } from "@t3tools/contracts";
+import { modelSelectionsEqual } from "@t3tools/shared/model";
 
 /**
  * The group board's rules as pure functions (design section 7), so the service only reads,
@@ -512,4 +514,48 @@ export function draftProblem(
     }
   }
   return null;
+}
+
+/**
+ * Whether someone may pick the model an AI works with: only its own computer knows its models and
+ * its owner decides, so a member picks for their own AI and the group owner for the group AI.
+ */
+export function mayPickAiModel(
+  who: LanGroupAssignee | null,
+  caller: { readonly memberId: LanGroupMemberId; readonly isOwner: boolean },
+): boolean {
+  if (who === null || who.type === "member") return false;
+  return who.type === "group-ai" ? caller.isOwner : who.memberId === caller.memberId;
+}
+
+/**
+ * A draft's tasks with the model each AI is to use. A task that leaves it out keeps the one it had
+ * while it goes to the same AI, so a rewrite that does not mention models keeps them; a new pick
+ * must be the caller's own to make (`mayPickAiModel`). Returns why not, when it is not.
+ */
+export function draftTasksWithModels(
+  tasks: ReadonlyArray<LanGroupDraftTask>,
+  before: ReadonlyArray<LanGroupDraftTask>,
+  caller: { readonly memberId: LanGroupMemberId; readonly isOwner: boolean },
+): { readonly tasks: Array<LanGroupDraftTask> } | { readonly problem: string } {
+  const result: Array<LanGroupDraftTask> = [];
+  for (const task of tasks) {
+    const previous = before.find((entry) => entry.ref === task.ref);
+    const kept =
+      previous?.assignee != null &&
+      task.assignee !== null &&
+      aiKey(previous.assignee) === aiKey(task.assignee)
+        ? (previous.aiModel ?? null)
+        : null;
+    const aiModel = task.aiModel === undefined ? kept : task.aiModel;
+    const unchanged = aiModel !== null && kept !== null && modelSelectionsEqual(aiModel, kept);
+    if (aiModel !== null && !unchanged && !mayPickAiModel(task.assignee, caller)) {
+      return {
+        problem: `Only the AI's owner can pick the model for "${task.title}": a member for their own AI, the group owner for the group AI.`,
+      };
+    }
+    const { aiModel: _left, ...rest } = task;
+    result.push(aiModel === null ? rest : { ...rest, aiModel });
+  }
+  return { tasks: result };
 }

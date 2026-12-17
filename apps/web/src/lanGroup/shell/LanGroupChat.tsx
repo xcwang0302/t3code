@@ -29,8 +29,12 @@ import { formatDayAwareTimestamp } from "../../timestampFormat";
 import { chatRows } from "../ai/cards.logic";
 import { LanGroupMessageCardView } from "../ai/LanGroupMessageCardView";
 import { LanGroupProgressSummary } from "../ai/LanGroupProgressSummary";
+import { LanGroupAssistantCard } from "../assistant/LanGroupAssistantCard";
+import { PinAction } from "../assistant/LanGroupPins";
 import { indexTasks } from "../board/lanGroupBoard.logic";
-import { sendLanGroupCommand } from "../client/hooks";
+import { getLanGroupClient, sendLanGroupCommand } from "../client/hooks";
+import { LanGroupPrivateRequest } from "../personal/LanGroupPrivateRequest";
+import { sharedMaterial } from "../personal/personalTools.logic";
 import { mentionsMember, type LanGroupViewState } from "../client/reduce";
 import type { LanGroupBoardSelection } from "../slots";
 import {
@@ -42,6 +46,7 @@ import {
   seenUpTo,
 } from "./chatRead";
 import { LanGroupComposer } from "./LanGroupComposer";
+import { LanGroupDraftFromShare } from "./LanGroupDraftFromShare";
 import { LanGroupMessageFiles } from "./LanGroupFiles";
 import { LanGroupMarkdown } from "./LanGroupMarkdown";
 import { LanGroupSharedMessage } from "./LanGroupSharedMessage";
@@ -240,10 +245,27 @@ function ChatMessage({
         </time>
         <span
           className={cn(
-            "opacity-0 group-hover/message:opacity-100 focus-within:opacity-100 pointer-coarse:opacity-100",
+            "flex items-center gap-0.5 opacity-0 group-hover/message:opacity-100 focus-within:opacity-100 pointer-coarse:opacity-100",
             mine && "order-first",
           )}
         >
+          {(!message.share || message.assistant) && !message.card && (
+            <LanGroupDraftFromShare
+              compact
+              capture={
+                message.assistant
+                  ? () => sharedMaterial(snapshot, message, Date.now(), m)
+                  : undefined
+              }
+              title={message.assistant?.title ?? ""}
+              text={message.text}
+              groupId={groupId}
+              attachments={message.attachments ?? []}
+            />
+          )}
+          {!message.card && message.assistant?.kind !== "pin" && (
+            <PinAction groupId={groupId} message={message} snapshot={snapshot} />
+          )}
           <Button
             size="xs"
             variant="ghost-muted"
@@ -255,8 +277,10 @@ function ChatMessage({
           </Button>
         </span>
       </div>
-      {message.share ? (
+      {message.share && !message.assistant ? (
         <LanGroupSharedMessage
+          groupId={groupId}
+          attachments={message.attachments ?? []}
           share={message.share}
           text={message.text}
           content={content}
@@ -264,7 +288,12 @@ function ChatMessage({
           requirements={snapshot.requirements}
           onOpenBoard={onOpenBoard}
         />
-      ) : message.text !== "" || quote !== null ? (
+      ) : (!message.assistant ||
+          message.author.type !== "group-ai" ||
+          message.assistant.kind === "pin" ||
+          ((message.assistant.kind === "handoff" || message.assistant.kind === "personal-board") &&
+            message.assistant.requesterId !== snapshot.me)) &&
+        (message.text !== "" || quote !== null) ? (
         <div
           className={cn(
             "flex max-w-[80%] min-w-0 flex-col rounded-2xl bg-message px-3.5 py-2 text-sm leading-relaxed text-message-foreground [overflow-wrap:anywhere]",
@@ -274,7 +303,17 @@ function ChatMessage({
           {content}
         </div>
       ) : null}
-      {!message.share && files && <div className="max-w-[80%] min-w-0">{files}</div>}
+      {(!message.share || message.assistant) && files && (
+        <div className="max-w-[80%] min-w-0">{files}</div>
+      )}
+      {message.assistant && (
+        <LanGroupAssistantCard
+          groupId={groupId}
+          snapshot={snapshot}
+          view={message.assistant}
+          onOpenBoard={onOpenBoard}
+        />
+      )}
       {card !== null ? <div className="w-full max-w-xl">{card}</div> : null}
       {mine ? <ReadLine message={message} snapshot={snapshot} joins={joins} /> : null}
     </article>
@@ -306,6 +345,7 @@ export function LanGroupChat({
   // Where the unread divider sits: what was read when the chat opened.
   const [dividerSeq] = useState(snapshot.readSeq);
   const [replyTo, setReplyTo] = useState<LanGroupMessage | null>(null);
+  const [privateRequest, setPrivateRequest] = useState<string | null>(null);
   // Whether the newest message is on screen; the observer reports it as soon as it starts.
   const [atBottom, setAtBottom] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -496,9 +536,23 @@ export function LanGroupChat({
         <div ref={bottomRef} aria-hidden className="h-px" />
       </div>
       <div className="chat-content-lane shrink-0 px-4 pb-4">
+        {privateRequest !== null && (
+          <LanGroupPrivateRequest
+            groupId={groupId}
+            snapshot={snapshot}
+            request={privateRequest}
+            replyTo={replyTo}
+            onClose={() => setPrivateRequest(null)}
+          />
+        )}
         <LanGroupComposer
           key={groupId}
           groupId={groupId}
+          personal={
+            getLanGroupClient().kind === "rpc"
+              ? { me: snapshot.me, open: setPrivateRequest }
+              : undefined
+          }
           candidates={candidates.filter(
             (candidate) => candidate.key !== mentionKey({ type: "member", memberId: snapshot.me }),
           )}

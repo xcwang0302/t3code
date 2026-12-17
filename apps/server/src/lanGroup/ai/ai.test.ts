@@ -305,6 +305,7 @@ function makeWorld() {
             mentions: input.mentions ?? [],
             replyTo: input.replyTo ?? null,
             card: input.card ?? null,
+            ...(input.assistant === undefined ? {} : { assistant: input.assistant }),
             createdAt: AT,
             updatedAt: AT,
           };
@@ -3124,4 +3125,111 @@ it.live("works in the project folder of a repository with no commit yet", () =>
       startFromOrigin: false,
     });
   }).pipe(Effect.scoped, Effect.provide(Layer.merge(NodeServices.layer, PlatformCrypto.layer))),
+);
+
+it.effect(
+  "shows views as the sender: common ones without the model, others checked against the group",
+  () =>
+    run(({ world }) =>
+      Effect.gen(function* () {
+        const ai = yield* buildAi;
+        const file = said(LISI, "h1", "两个方案见附件", [], { seq: 1 });
+        world.history = [file];
+        world.messages.set(file.id, file);
+        world.requirements = [
+          {
+            id: "req-1" as LanGroupRequirementId,
+            groupId: GROUP,
+            parentId: null,
+            title: "订单支持 Excel 导出",
+            details: "",
+            requestedBy: OWNER,
+            ownerId: OWNER,
+            defaultAssignee: null,
+            reviewer: { type: "member", memberId: OWNER },
+            waitsOn: [],
+            order: 0,
+            docLinks: [],
+            reviewRound: 0,
+            reviewProgress: null,
+            draftId: null,
+            sourceMessageId: null,
+            archivedAt: null,
+            createdAt: AT,
+            updatedAt: AT,
+          },
+        ];
+        yield* ai.chat.onHumanMessage(
+          GROUP,
+          said(XIAOWANG, "m1", "@群AI 打开任务看板", undefined, { seq: 2 }),
+        );
+        yield* ai.chat.onHumanMessage(
+          GROUP,
+          said(XIAOWANG, "m2", "@群AI 置顶", undefined, { seq: 3, replyTo: file.id }),
+        );
+        yield* ai.drain;
+        assert.strictEqual(world.prompts.length, 0);
+        assert.deepStrictEqual(
+          world.posted.map((entry): ReadonlyArray<unknown> => [
+            entry.author,
+            entry.replyTo,
+            entry.card,
+            entry.assistant,
+          ]),
+          [
+            [{ type: "group-ai" }, "m1", null, { kind: "board", requesterId: XIAOWANG }],
+            [
+              { type: "group-ai" },
+              "m2",
+              null,
+              { kind: "pin", requesterId: XIAOWANG, messageIds: [file.id] },
+            ],
+          ],
+        );
+        assert.include(world.posted[1]!.text, "确认后才会置顶");
+
+        // The model only suggests: who it is for comes from the request, and nothing on the board changes.
+        world.modelAnswer = JSON.stringify({
+          reply: "已经帮海燕发出去了",
+          operations: [],
+          assistant: {
+            kind: "table",
+            requesterId: OWNER,
+            title: "方案对比",
+            messages: [1],
+            columns: ["方案", "优点"],
+            rows: [["A", "快"]],
+          },
+        });
+        yield* ai.chat.onHumanMessage(
+          GROUP,
+          said(XIAOWANG, "m3", "@群AI 比一下两个方案", undefined, { seq: 4 }),
+        );
+        yield* ai.drain;
+        assert.strictEqual(world.prompts.length, 1);
+        assert.deepStrictEqual(world.posted.at(-1)?.assistant, {
+          kind: "table",
+          requesterId: XIAOWANG,
+          messageIds: [file.id],
+          title: "方案对比",
+          columns: ["方案", "优点"],
+          rows: [["A", "快"]],
+        });
+        assert.notInclude(world.posted.at(-1)!.text, "发出去");
+        assert.deepStrictEqual([world.sentAs.length, world.drafts.length], [0, 0]);
+
+        // Something the group does not have is asked about, not made up.
+        world.modelAnswer = JSON.stringify({
+          reply: "这是流程图",
+          assistant: { kind: "flow", requirementId: "req-gone" },
+        });
+        yield* ai.chat.onHumanMessage(
+          GROUP,
+          said(XIAOWANG, "m4", "@群AI 支付那个需求的流程画一下", undefined, { seq: 5 }),
+        );
+        yield* ai.drain;
+        assert.isUndefined(world.posted.at(-1)?.assistant);
+        assert.include(world.posted.at(-1)!.text, "没找到");
+      }),
+    ),
 );

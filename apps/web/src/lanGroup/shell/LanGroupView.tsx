@@ -1,11 +1,12 @@
 import type { LanGroupId, LanGroupTaskId } from "@t3tools/contracts";
-import { EllipsisIcon, WifiOffIcon } from "lucide-react";
+import { EllipsisIcon, PinIcon, WifiOffIcon } from "lucide-react";
 import { T, useGT } from "gt-react";
 import { type ReactNode, useEffect, useState, useSyncExternalStore } from "react";
 
 import { Alert, AlertDescription, AlertTitle } from "../../components/ui/alert";
 import { Button } from "../../components/ui/button";
 import { cn } from "../../lib/utils";
+import { GroupViewDialog } from "../assistant/LanGroupAssistantCard";
 import { LanGroupBoardTab } from "../board/LanGroupBoardTab";
 import { useTodoItems } from "../board/LanGroupTodoBar";
 import type { LanGroupViewState } from "../client/reduce";
@@ -85,10 +86,12 @@ export function LanGroupView({
   const gt = useGT();
   const todos = useTodoItems(view.snapshot);
   const [tab, setTab] = useState<LanGroupTab>("chat");
+  const [resourcesOpen, setResourcesOpen] = useState(false);
   const [selected, setSelected] = useState<LanGroupBoardSelection | null>(null);
   const request = useSyncExternalStore(subscribeGroupFocus, readGroupFocus, () => null);
   const [focus, setFocus] = useState<GroupFocusRequest | null>(null);
   if (request?.groupId === groupId && request.token !== focus?.token) {
+    setResourcesOpen(false);
     setFocus(request);
     if ("selection" in request) {
       setSelected(request.selection);
@@ -195,6 +198,17 @@ export function LanGroupView({
           </TabButton>
         </div>
         <div className="ms-auto flex items-center gap-1">
+          {snapshot.pinnedMessages?.length ? (
+            <Button
+              size="icon-sm"
+              variant="ghost-muted"
+              aria-label={gt("Pinned messages")}
+              title={gt("Pinned messages")}
+              onClick={() => setResourcesOpen(true)}
+            >
+              <PinIcon />
+            </Button>
+          ) : null}
           <LanGroupMembersPanel snapshot={snapshot} />
           <Button
             size="icon-sm"
@@ -208,6 +222,16 @@ export function LanGroupView({
           </Button>
         </div>
       </div>
+      {resourcesOpen && (
+        <GroupViewDialog
+          groupId={groupId}
+          title={gt("Group resources")}
+          view={{ kind: "resources", requesterId: snapshot.me }}
+          snapshot={snapshot}
+          onOpenBoard={openOnBoard}
+          onClose={() => setResourcesOpen(false)}
+        />
+      )}
       {view.connection !== "connected" ? (
         <div className="shrink-0 px-4 pt-3">
           <Alert variant="warning">

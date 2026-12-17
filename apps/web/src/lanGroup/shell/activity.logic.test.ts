@@ -1,4 +1,5 @@
 import type {
+  LanGroupMemberId,
   LanGroupMessage,
   LanGroupMessageId,
   LanGroupRequirement,
@@ -17,7 +18,7 @@ import {
   groupTask,
 } from "../ai/jobRequests.testkit";
 import { todoItems } from "../board/lanGroupBoard.logic";
-import { groupActivity } from "./activity.logic";
+import { type AttentionItem, groupActivity, myRiskAlerts } from "./activity.logic";
 
 const at = (minute: number) => `2026-12-04T01:${String(minute).padStart(2, "0")}:00.000Z`;
 
@@ -78,6 +79,85 @@ const requirement: LanGroupRequirement = {
 };
 
 describe("groupActivity", () => {
+  it("flags failing checks and stuck work with what it holds up, and alerts only who can act", () => {
+    const first = {
+      ...requirement,
+      id: "sub-first" as LanGroupRequirementId,
+      parentId: requirement.id,
+    };
+    const second = { ...first, id: "sub-second" as LanGroupRequirementId, waitsOn: [first.id] };
+    const checksFailing = (id: string, review: LanGroupTask["review"]) =>
+      groupTask({
+        id: id as LanGroupTaskId,
+        title: id,
+        column: "review",
+        review,
+        progress: { ...failed(id, 6).progress!, stage: "awaiting-review", checks: "failing" },
+      });
+    const snapshot = groupSnapshot({
+      requirements: [requirement, first, second],
+      tasks: [
+        { ...failed("task-stuck", 3), requirementId: first.id },
+        groupTask({
+          id: "task-next" as LanGroupTaskId,
+          column: "todo",
+          waitsOn: ["task-stuck" as LanGroupTaskId],
+        }),
+        groupTask({
+          id: "task-after" as LanGroupTaskId,
+          column: "todo",
+          waitsOn: ["task-next" as LanGroupTaskId],
+        }),
+        groupTask({ id: "task-later" as LanGroupTaskId, column: "todo", requirementId: second.id }),
+        failed("task-alone", 8),
+        checksFailing("task-red", {
+          mode: "reviewer",
+          reviewer: { type: "member", memberId: ZHANGSAN },
+        }),
+        // Delivered is done: nobody reviews it, so its checks are not anyone's to act on.
+        checksFailing("task-unreviewed", { mode: "none" }),
+        groupTask({
+          id: "task-orphan" as LanGroupTaskId,
+          column: "todo",
+          assignee: { type: "member-ai", memberId: "member-gone" as LanGroupMemberId },
+        }),
+      ],
+      jobRequests: [],
+      drafts: [],
+    });
+    const risks = (items: ReadonlyArray<AttentionItem>) =>
+      items.map(({ kind, task, holds }) => [kind, task.id, holds.map((held) => held.id)]);
+
+    // 小王 can neither retry nor review any of it, so it all shows under attention.
+    const watching = { ...snapshot, me: XIAOWANG };
+    const seen = groupActivity(watching, todoItems(watching, []));
+    expect(risks(seen.attention)).toEqual([
+      ["failed", "task-stuck", ["task-next", "task-later", "task-after"]],
+      ["failed", "task-alone", []],
+      ["checks", "task-red", []],
+      ["cannot-start", "task-orphan", []],
+    ]);
+    expect(seen.warnings).toEqual([]);
+    expect(seen.recent.some((item) => "task" in item && item.task.id === "task-red")).toBe(false);
+    expect(myRiskAlerts(watching)).toEqual([]);
+
+    // 张三 retries and reviews, so it waits for them and only what the to-do row omits is added.
+    const owning = groupActivity(snapshot, todoItems(snapshot, []));
+    expect(risks(owning.attention)).toEqual([["cannot-start", "task-orphan", []]]);
+    expect(risks(owning.warnings)).toEqual([
+      ["failed", "task-stuck", ["task-next", "task-later", "task-after"]],
+      ["checks", "task-red", []],
+    ]);
+    expect(myRiskAlerts(snapshot).map(({ key, selection }) => [key, selection])).toEqual([
+      ["failed:task-stuck:0", { type: "task", taskId: "task-stuck" }],
+      ["checks:task-red:0", { type: "task", taskId: "task-red" }],
+    ]);
+    // 李四's AI failed it, so they can retry it, but the review is not theirs.
+    expect(myRiskAlerts({ ...snapshot, me: LISI }).map(({ key }) => key)).toEqual([
+      "failed:task-stuck:0",
+    ]);
+  });
+
   it("only suggests a parallel review while another dependency is still open", () => {
     const ready = {
       ...requirement,

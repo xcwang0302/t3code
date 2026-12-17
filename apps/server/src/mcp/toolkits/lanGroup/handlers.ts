@@ -1,5 +1,7 @@
 import {
+  lanGroupBoardIndex,
   LanGroupRequestId,
+  lanGroupTaskArchived,
   OrchestratorMcpFailure,
   type LanGroupAssignee,
   type LanGroupAttachmentId,
@@ -28,6 +30,7 @@ import { threadWorkspaceRoot } from "../../../project/threadWorkspaceRoot.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import { loadCaller } from "../../threadAccess.ts";
+import { readBoard, type BoardScope } from "./board.ts";
 import { readSharedFiles } from "./sharedFiles.ts";
 import { LanGroupToolkit } from "./tools.ts";
 
@@ -137,6 +140,47 @@ const resolveRequirement = Effect.fn("mcp.lanGroupRequirement")(function* (
   );
 });
 
+/** A task on the group's board, by id or by its title; archived ones are off the board. */
+const resolveTask = Effect.fn("mcp.lanGroupTask")(function* (
+  snapshot: LanGroupSnapshot,
+  named: string,
+) {
+  const wanted = named.toLowerCase();
+  const index = lanGroupBoardIndex(snapshot);
+  const live = snapshot.tasks.filter((task) => !lanGroupTaskArchived(task, index));
+  const byId = live.find((task) => task.id === named);
+  const byTitle = live.filter((task) => task.title.trim().toLowerCase() === wanted);
+  if (byId === undefined && byTitle.length > 1) {
+    return yield* refuse(`Several tasks are called "${named}". Use the task's id.`);
+  }
+  const found = byId ?? byTitle[0];
+  if (found !== undefined) return found.id;
+  const open = live.slice(0, 30).map((task) => `${task.title} (id: ${task.id})`);
+  return yield* refuse(
+    `No task "${named}" on the group's board.${open.length === 0 ? "" : ` Tasks: ${open.join(", ")}.`}`,
+  );
+});
+
+/** A member of the group, by id or by the name the group shows. */
+const resolveMember = Effect.fn("mcp.lanGroupMember")(function* (
+  members: ReadonlyArray<LanGroupMember>,
+  named: string,
+) {
+  const wanted = named.trim().toLowerCase();
+  const byId = members.find((entry) => entry.id === named.trim());
+  const byName = members.filter((entry) => entry.name.trim().toLowerCase() === wanted);
+  if (byId === undefined && byName.length > 1) {
+    return yield* refuse(`Several members are called "${named}". Use the member's id.`);
+  }
+  const found = byId ?? byName[0];
+  if (found === undefined) {
+    return yield* refuse(
+      `No member "${named}" in the group. Members: ${members.map((entry) => entry.name).join(", ")}.`,
+    );
+  }
+  return found;
+});
+
 /** The files a thread shares, read from its own workspace; only a full-access thread may. */
 const filesToShare = Effect.fn("mcp.lanGroupFilesToShare")(function* (
   paths: ReadonlyArray<string>,
@@ -166,19 +210,7 @@ const resolveTarget = Effect.fn("mcp.lanGroupTarget")(function* (
   target: Target,
 ) {
   if (target.type === "group-ai") return { type: "group-ai" } satisfies LanGroupAssignee;
-  const wanted = target.member.trim().toLowerCase();
-  const members = yield* membersOf(groupId);
-  const byId = members.find((entry) => entry.id === target.member.trim());
-  const byName = members.filter((entry) => entry.name.trim().toLowerCase() === wanted);
-  if (byId === undefined && byName.length > 1) {
-    return yield* refuse(`Several members are called "${target.member}". Use the member's id.`);
-  }
-  const found = byId ?? byName[0];
-  if (found === undefined) {
-    return yield* refuse(
-      `No member "${target.member}" in the group. Members: ${members.map((entry) => entry.name).join(", ")}.`,
-    );
-  }
+  const found = yield* resolveMember(yield* membersOf(groupId), target.member);
   if (target.type === "member-ai" && found.ai === null) {
     return yield* refuse(`${found.name} has no AI in this group; hand it to them as a person.`);
   }
@@ -336,15 +368,48 @@ export const layer = McpToolAccess.toLayer(LanGroupToolkit, {
       return { group: { id: snapshot.group.id, name: snapshot.group.name }, messages };
     }),
   ),
+  lan_group_read_board: McpToolAccess.readsAsCaller((input) =>
+    Effect.gen(function* () {
+      const groupId = yield* resolveGroup(input.group, "read");
+      const snapshot = yield* snapshotOf(groupId);
+      if (snapshot === null) return yield* unreachable();
+      const scope: BoardScope =
+        input.task !== undefined
+          ? { type: "task", id: yield* resolveTask(snapshot, input.task) }
+          : input.requirement !== undefined
+            ? { type: "requirement", id: yield* resolveRequirement(snapshot, input.requirement) }
+            : { type: "board" };
+      return readBoard(snapshot, scope);
+    }),
+  ),
   lan_group_send_message: McpToolAccess.writes(
     (input) =>
       Effect.gen(function* () {
         const groupId = yield* resolveGroup(input.group, "post");
         let requirementId: LanGroupRequirementId | undefined;
-        if (input.requirement !== undefined) {
+        let view: Extract<LanGroupCommand, { type: "message.send" }>["view"];
+        if (input.requirement !== undefined || input.view !== undefined) {
           const snapshot = yield* snapshotOf(groupId);
           if (snapshot === null) return yield* unreachable();
-          requirementId = yield* resolveRequirement(snapshot, input.requirement);
+          if (input.requirement !== undefined) {
+            requirementId = yield* resolveRequirement(snapshot, input.requirement);
+          }
+          // Only ids of this group's own board go out; the host draws the view for each reader.
+          if (input.view !== undefined) {
+            const { kind, task, member, period } = input.view;
+            const taskId = task === undefined ? undefined : yield* resolveTask(snapshot, task);
+            const memberId =
+              member === undefined
+                ? undefined
+                : (yield* resolveMember(snapshot.members, member)).id;
+            view = {
+              kind,
+              ...(requirementId === undefined ? {} : { requirementId }),
+              ...(taskId === undefined ? {} : { taskId }),
+              ...(memberId === undefined ? {} : { memberId }),
+              ...(period === undefined ? {} : { period }),
+            };
+          }
         }
         const files = input.files === undefined ? [] : yield* filesToShare(input.files);
         const scope = yield* McpInvocationContext.McpInvocationContext;
@@ -357,6 +422,7 @@ export const layer = McpToolAccess.toLayer(LanGroupToolkit, {
           thread.threadId,
           groupId,
           requirementId,
+          view,
           input.title,
           input.text,
           files,
@@ -397,6 +463,7 @@ export const layer = McpToolAccess.toLayer(LanGroupToolkit, {
               title: input.title,
               ...(requirementId === undefined ? {} : { requirementId }),
             },
+            ...(view === undefined ? {} : { view }),
             fromMyAi: true,
           },
           "message",

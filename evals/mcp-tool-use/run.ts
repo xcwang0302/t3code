@@ -518,6 +518,7 @@ const t3SourceTools: ReadonlyArray<Tool.Any> = [
   // The other LAN group tools are listed only in LAN group task threads.
   .concat([
     LanGroupToolkit.tools.lan_group_read_messages,
+    LanGroupToolkit.tools.lan_group_read_board,
     LanGroupToolkit.tools.lan_group_send_message,
   ]);
 // McpHttpServer decodes arguments with each tool's JSON codec, which drops undeclared keys.

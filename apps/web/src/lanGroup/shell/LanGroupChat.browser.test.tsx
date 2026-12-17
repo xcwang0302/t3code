@@ -49,7 +49,11 @@ type Handler = (
 ) => Promise<LanGroupCommandResult> | null;
 
 /** The prototype's group as 张三, on the browser page, with `handle` answering some commands. */
-function group(handle: Handler = () => null, prepare = (snapshot: LanGroupSnapshot) => snapshot) {
+function group(
+  handle: Handler = () => null,
+  prepare = (snapshot: LanGroupSnapshot) => snapshot,
+  kind: "rpc" | "browser" = "browser",
+) {
   const fake = createFakeLanGroupClient();
   const command = vi.fn(
     (groupId: LanGroupId, next: LanGroupCommand, requestId?: string) =>
@@ -57,7 +61,7 @@ function group(handle: Handler = () => null, prepare = (snapshot: LanGroupSnapsh
   );
   setLanGroupClientForTesting({
     ...fake,
-    kind: "browser",
+    kind,
     command,
     subscribeGroup: (groupId, onItem, onError) =>
       fake.subscribeGroup(
@@ -103,6 +107,99 @@ const fileInput = () =>
   document.querySelector<HTMLInputElement>('form[aria-label="Write a message"] input[type=file]')!;
 
 describe("LanGroupChat", () => {
+  it("opens an embedded flow without navigating anyone else and follows a sub-requirement", async () => {
+    using client = group(undefined, (snapshot) => ({
+      ...snapshot,
+      messages: [
+        {
+          ...withFiles,
+          attachments: [],
+          author: { type: "group-ai" },
+          text: "Group flow",
+          assistant: {
+            kind: "flow",
+            requesterId: snapshot.me,
+            requirementId: snapshot.requirements[0]!.id,
+          },
+        },
+      ],
+    }));
+    await using screen = await render(<Group />);
+    await screen.getByRole("button", { name: "Dependency flow", exact: true }).click();
+    await expect.element(screen.getByRole("group", { name: "Flow" })).not.toBeInTheDocument();
+    await screen.getByRole("button", { name: "Expand Dependency flow" }).click();
+    const dialog = page.getByRole("dialog", { name: "Dependency flow" });
+    await dialog.getByRole("button", { name: /^导出功能 ·/ }).click();
+    await expect
+      .element(screen.getByRole("heading", { name: "导出功能", exact: true }))
+      .toBeVisible();
+    expect(client.sent("message.send")).toHaveLength(0);
+  });
+
+  it("keeps pinning explicit, with an unpin action in group resources", async () => {
+    using client = group();
+    await using screen = await render(<Group />);
+    await expect.element(textbox()).toBeVisible();
+    expect(client.sent("message.pin")).toHaveLength(0);
+    await screen.getByRole("button", { name: "Pin to group resources" }).first().click();
+    await screen.getByRole("button", { name: "Pinned messages" }).click();
+    const panel = page.getByRole("dialog", { name: "Group resources" });
+    await panel.getByRole("button", { name: "Unpin from group resources" }).click();
+    await expect
+      .element(panel.getByRole("button", { name: "Unpin from group resources" }))
+      .not.toBeInTheDocument();
+    expect(client.sent("message.pin").map(([, command]) => command)).toMatchObject([
+      { pinned: true },
+      { pinned: false },
+    ]);
+  });
+
+  it("keeps the local AI request private across edits and remounts, even after editing the mention", async () => {
+    using sent = group(undefined, undefined, "rpc");
+    await using screen = await render(<Group />);
+    await userEvent.type(textbox(), "@My");
+    await screen.getByRole("option", { name: /My AI/ }).click();
+    await userEvent.type(textbox(), "private memo");
+    await userEvent.keyboard("{Home} ");
+    await expect.element(screen.getByRole("button", { name: "Open privately" })).toBeEnabled();
+    await textbox().fill("private memo");
+    await screen.unmount();
+    await using again = await render(<Group />);
+    await expect.element(again.getByRole("button", { name: "Open privately" })).toBeEnabled();
+    await textbox().click();
+    await userEvent.keyboard("{Enter}");
+    await expect.element(page.getByRole("dialog", { name: "Continue in my thread" })).toBeVisible();
+    expect(sent.sent("message.send")).toHaveLength(0);
+    await userEvent.keyboard("{Escape}");
+    await textbox().fill("");
+    await textbox().fill("@我的AI 我的看板");
+    await userEvent.keyboard("{Enter}");
+    await expect.element(page.getByRole("dialog", { name: "My board" })).toBeVisible();
+    expect(sent.sent("message.send")).toHaveLength(0);
+  });
+
+  it("keeps a private action out of another member's UI but renders a receipt", async () => {
+    using _group = group(undefined, (snapshot) => ({
+      ...snapshot,
+      messages: [
+        {
+          ...withFiles,
+          author: { type: "group-ai" },
+          text: "Only the requester can open this board.",
+          assistant: {
+            kind: "personal-board",
+            requesterId: snapshot.members.find((m) => m.id !== snapshot.me)!.id,
+          },
+        },
+      ],
+    }));
+    await using screen = await render(<Group />);
+    await expect.element(screen.getByText("Only the requester can open this board.")).toBeVisible();
+    await expect
+      .element(screen.getByRole("button", { name: "Open my board" }))
+      .not.toBeInTheDocument();
+  });
+
   it("opens a shared transcript on demand without loading its markup and goes to its requirement", async () => {
     const text = "A shared decision\n".repeat(30) + "End of discussion";
     using _group = group(undefined, (snapshot) => ({

@@ -1,4 +1,9 @@
-import type { LanGroupRequirement, LanGroupShare } from "@t3tools/contracts";
+import type {
+  LanGroupAttachment,
+  LanGroupId,
+  LanGroupRequirement,
+  LanGroupShare,
+} from "@t3tools/contracts";
 import { ArrowUpRightIcon, FilesIcon, MessageSquareIcon } from "lucide-react";
 import { useGT } from "gt-react";
 import { useState, type ReactNode } from "react";
@@ -8,6 +13,8 @@ import type { LanGroupBoardSelection } from "../slots";
 import { LanGroupDraftFromShare } from "./LanGroupDraftFromShare";
 
 export function LanGroupSharedMessage({
+  groupId,
+  attachments,
   share,
   text,
   content,
@@ -15,6 +22,8 @@ export function LanGroupSharedMessage({
   requirements,
   onOpenBoard,
 }: {
+  readonly groupId: LanGroupId;
+  readonly attachments: readonly LanGroupAttachment[];
   readonly share: LanGroupShare;
   readonly text: string;
   readonly content: ReactNode;
@@ -79,7 +88,12 @@ export function LanGroupSharedMessage({
           </div>
         </div>
       ) : null}
-      {text !== "" && <LanGroupDraftFromShare title={share.title} text={text} />}
+      <LanGroupDraftFromShare
+        title={share.title}
+        text={text}
+        groupId={groupId}
+        attachments={attachments}
+      />
     </section>
   );
 }
