@@ -21,6 +21,16 @@ Logs emitted inside an active span (`Effect.log*`) attach as span events unless 
 
 Event-loop stalls (>2 s) write `server.eventLoop.stall` spans and append to `event-loop-stalls.ndjson` beside the trace file. SQLite spans carry `db.connection` (`writer`/`reader`) and `db.lock_wait_ms` (queue wait off the event loop—subtract it before blaming query speed). Metrics live only in-process unless OTLP export is enabled.
 
+### A LAN group member can send messages but misses replies
+
+Desktop members send commands over HTTPS and receive updates, including their own messages, over a separate WebSocket. Check both paths before changing AI permissions or asking someone to rejoin.
+
+1. On the host, confirm the member's message appears in the group. Match its timestamp to a successful `POST /lan-group/v1/command` in the server trace. A `200` alone could belong to another command.
+2. Check `LanGroupHostStore.connectionOpened` and `LanGroupHostStore.connectionClosed` alongside the member's online and offline events. Match the spans by trace ID to `GET /lan-group/v1/events`. Use the **end** time of that request. A `499` with `Interrupted` records a client-side disconnect as seen by the host. It does not identify what broke the connection or what the member saw.
+3. Look for a later online event for that member. An open WebSocket may have no completed GET span yet. If the member stays offline while messages still arrive on the host, capture the member's server trace and exact error before restarting their local T3 server. Check for `LanGroupMemberLinks.connectOnce` attempts around the disconnect.
+
+Verify recovery on both ends. The host should show the member online, and the member should see missed messages and a new reply without resending the original request.
+
 ## Local OTLP stack (Grafana LGTM)
 
 ```sh
